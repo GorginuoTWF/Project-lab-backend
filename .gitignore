@@ -20,3 +20,6 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# Secrets — JWT_SECRET, DB credentials
+.env

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -9,13 +10,23 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 	"golang.org/x/crypto/bcrypt"
 )
 
 // minPasswordLength matches the minimum the client-facing forms advertise.
 const minPasswordLength = 6
+
+// tokenLifetime is how long an issued JWT stays valid. There is no refresh
+// mechanism — this is a prototype, and a 24h expiry keeps a local dev
+// session alive for a full working day without needing one. Logging out
+// is purely client-side (the frontend drops the token); since the token
+// itself is stateless there is no server-side session to invalidate.
+const tokenLifetime = 24 * time.Hour
 
 // ── embedded UI ──────────────────────────────────────────────────────────────
 
@@ -563,6 +574,85 @@ func checkPasswordHash(password, hash string) bool {
 	return err == nil
 }
 
+// ── JWT auth ──────────────────────────────────────────────────────────────────
+
+type contextKey string
+
+const userIDContextKey contextKey = "userID"
+
+// jwtSecret is read once at startup (see requireJWTSecret in main) and kept
+// here so createToken/parseToken don't re-read the environment on every
+// request. There is no default — an unset JWT_SECRET is a startup error,
+// never a silently-used fallback value.
+var jwtSecret []byte
+
+// requireJWTSecret reads JWT_SECRET from the environment or exits the
+// process with a clear error. Called once at startup so misconfiguration is
+// caught immediately instead of failing confusingly on the first login.
+func requireJWTSecret() {
+	secret := os.Getenv("JWT_SECRET")
+	if secret == "" {
+		log.Fatal("JWT_SECRET is not set — refusing to start (no default secret is used)")
+	}
+	jwtSecret = []byte(secret)
+}
+
+func createToken(user User) (string, error) {
+	claims := jwt.MapClaims{
+		"user_id": user.ID,
+		"email":   user.Email,
+		"exp":     time.Now().Add(tokenLifetime).Unix(),
+		"iat":     time.Now().Unix(),
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return token.SignedString(jwtSecret)
+}
+
+// parseToken validates signature and expiry and returns the user id encoded
+// in the token's claims.
+func parseToken(tokenString string) (int, error) {
+	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+		}
+		return jwtSecret, nil
+	})
+	if err != nil || !token.Valid {
+		return 0, fmt.Errorf("invalid token")
+	}
+	claims, ok := token.Claims.(jwt.MapClaims)
+	if !ok {
+		return 0, fmt.Errorf("invalid token claims")
+	}
+	idFloat, ok := claims["user_id"].(float64)
+	if !ok {
+		return 0, fmt.Errorf("invalid token subject")
+	}
+	return int(idFloat), nil
+}
+
+// requireAuth validates the Authorization: Bearer <token> header and puts
+// the authenticated user's id on the request context for downstream
+// handlers. Responds 401 and stops the chain on any failure.
+func requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		authHeader := r.Header.Get("Authorization")
+		parts := strings.SplitN(authHeader, " ", 2)
+		if len(parts) != 2 || parts[0] != "Bearer" || parts[1] == "" {
+			http.Error(w, "Authentication token is required", http.StatusUnauthorized)
+			return
+		}
+		userID, err := parseToken(parts[1])
+		if err != nil {
+			http.Error(w, "Invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userIDContextKey, userID)
+		next(w, r.WithContext(ctx))
+	}
+}
+
 func registerUser(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
@@ -634,10 +724,41 @@ func loginUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user.Password = ""
+	token, err := createToken(user)
+	if err != nil {
+		serverError(w, "loginUser createToken", err)
+		return
+	}
 	json.NewEncoder(w).Encode(map[string]any{
 		"message": "Login successful",
+		"token":   token,
 		"user":    user,
 	})
+}
+
+// meHandler returns the currently authenticated user, resolved from the
+// token validated by requireAuth. The frontend needs this to restore a
+// session after a page reload without re-sending credentials.
+func meHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	userID, _ := r.Context().Value(userIDContextKey).(int)
+
+	var user User
+	err := db.QueryRow("SELECT id, name, email FROM users WHERE id=$1", userID).Scan(&user.ID, &user.Name, &user.Email)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			http.Error(w, "User no longer exists", http.StatusUnauthorized)
+			return
+		}
+		serverError(w, "meHandler query", err)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"user": user})
 }
 
 // ── user CRUD handlers ───────────────────────────────────────────────────────
@@ -785,12 +906,16 @@ func deleteUser(w http.ResponseWriter, r *http.Request) {
 
 // ── middleware ────────────────────────────────────────────────────────────────
 
+// enableCORS restricts cross-origin requests to the Angular dev server
+// (configurable via CORS_ORIGIN, e.g. for a future production frontend
+// origin) instead of the previous wildcard "*", and allows the
+// Authorization header so the frontend can send its bearer token.
 func enableCORS(next http.Handler) http.Handler {
+	allowedOrigin := getEnv("CORS_ORIGIN", "http://localhost:4200")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// allow browser-based clients from any origin to talk to us
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -802,17 +927,24 @@ func enableCORS(next http.Handler) http.Handler {
 // ── main ──────────────────────────────────────────────────────────────────────
 
 func main() {
+	// Optional — fine if .env doesn't exist (e.g. env vars set another way).
+	_ = godotenv.Load()
+
+	requireJWTSecret()
 	initDB()
 	defer db.Close()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", serveUI)
-	// authentication endpoints
+	// authentication endpoints — registration and login stay public,
+	// everything that reads or changes user data now requires a valid token.
 	mux.HandleFunc("/api/register", registerUser)
 	mux.HandleFunc("/api/login", loginUser)
+	mux.HandleFunc("/api/me", requireAuth(meHandler))
 
-	// user management (CRUD)
-	mux.HandleFunc("/api/users", func(w http.ResponseWriter, r *http.Request) {
+	// user management (CRUD) — previously reachable by anyone with no
+	// token at all; now behind requireAuth.
+	mux.HandleFunc("/api/users", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			getUsers(w, r)
 			return
@@ -822,8 +954,8 @@ func main() {
 			return
 		}
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	})
-	mux.HandleFunc("/api/users/", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("/api/users/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		// trailing slash route: includes id
 		switch r.Method {
 		case http.MethodPut:
@@ -833,7 +965,7 @@ func main() {
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	})
+	}))
 
 	port := getEnv("PORT", "8080")
 	log.Println("Auth server running on http://localhost:" + port)
