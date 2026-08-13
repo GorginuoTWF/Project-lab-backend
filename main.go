@@ -959,6 +959,60 @@ func main() {
 		}
 	}))
 
+	// Compliance/certification catalog — companies, certification_types,
+	// products and company_certifications have no owner column (see
+	// migrations/0002-0006), so requireAuth alone is the access rule: any
+	// authenticated user can read and maintain the shared catalog.
+	mux.HandleFunc("/api/companies", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:  listCompanies,
+		http.MethodPost: createCompany,
+	})))
+	mux.HandleFunc("/api/companies/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:    getCompany,
+		http.MethodPut:    updateCompany,
+		http.MethodDelete: deleteCompany,
+	})))
+
+	mux.HandleFunc("/api/certification-types", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:  listCertificationTypes,
+		http.MethodPost: createCertificationType,
+	})))
+	mux.HandleFunc("/api/certification-types/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:    getCertificationType,
+		http.MethodPut:    updateCertificationType,
+		http.MethodDelete: deleteCertificationType,
+	})))
+
+	mux.HandleFunc("/api/products", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:  listProducts,
+		http.MethodPost: createProduct,
+	})))
+	mux.HandleFunc("/api/products/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:    getProduct,
+		http.MethodPut:    updateProduct,
+		http.MethodDelete: deleteProduct,
+	})))
+
+	mux.HandleFunc("/api/company-certifications", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:  listCompanyCertifications,
+		http.MethodPost: createCompanyCertification,
+	})))
+	mux.HandleFunc("/api/company-certifications/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:    getCompanyCertification,
+		http.MethodPut:    updateCompanyCertification,
+		http.MethodDelete: deleteCompanyCertification,
+	})))
+
+	// Lanes — owner-scoped (see lanes.go). /api/lanes/{id}/stops,
+	// /api/lanes/{id}/stops/{stopId} and /api/lanes/{id}/risk-assessment
+	// all share the "/api/lanes/" prefix, so the trailing-slash route
+	// dispatches on path shape first, then method.
+	mux.HandleFunc("/api/lanes", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet:  listLanes,
+		http.MethodPost: createLane,
+	})))
+	mux.HandleFunc("/api/lanes/", requireAuth(dispatchLaneSubroute))
+
 	port := getEnv("PORT", "8080")
 	log.Println("Auth server running on http://localhost:" + port)
 	log.Fatal(http.ListenAndServe(":"+port, enableCORS(mux)))
