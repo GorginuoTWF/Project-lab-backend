@@ -22,12 +22,26 @@ type riskAssessmentCell struct {
 	CompanyName         string  `json:"company_name"`
 	CertificationTypeID int     `json:"certification_type_id"`
 	CertificationCode   string  `json:"certification_code"`
+	CertificationName   string  `json:"certification_name"`
+	IssuingBody         string  `json:"issuing_body"`
 	Status              string  `json:"status"`
 	Reason              string  `json:"reason"`
+	IssuedAt            *string `json:"issued_at"`
 	ExpiresAt           *string `json:"expires_at"`
 	EvidenceSource      string  `json:"evidence_source"`
 	AssessedAgainst     string  `json:"assessed_against"`
 	Approximate         bool    `json:"approximate"`
+
+	// Detail-panel fields (Stage 3): nil/false whenever there is no
+	// company_certifications row at all for this (company, certification
+	// type) pair — i.e. exactly the "unknown" case, which the frontend
+	// panel is expected to explain as "no record", not as an empty/broken
+	// document viewer.
+	CompanyCertificationID *int    `json:"company_certification_id"`
+	ReferenceNumber        *string `json:"reference_number"`
+	HasDocument            bool    `json:"has_document"`
+	DocumentSHA256         *string `json:"document_sha256"`
+	DocumentSizeBytes      *int64  `json:"document_size_bytes"`
 }
 
 type riskAssessmentSummary struct {
@@ -83,9 +97,9 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var requirements []compliance.Requirement
-	certNames := map[int]string{}
+	certTypes := map[int]certTypeInfo{}
 	if lane.ProductID != nil {
-		requirements, certNames, err = loadRequirementsForAssessment(*lane.ProductID)
+		requirements, certTypes, err = loadRequirementsForAssessment(*lane.ProductID)
 		if err != nil {
 			serverError(w, "getLaneRiskAssessment load requirements", err)
 			return
@@ -96,7 +110,7 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 	for _, s := range stops {
 		companyIDs = append(companyIDs, s.CompanyID)
 	}
-	records, err := loadCertRecordsForAssessment(companyIDs)
+	records, certDetails, err := loadCertRecordsForAssessment(companyIDs)
 	if err != nil {
 		serverError(w, "getLaneRiskAssessment load records", err)
 		return
@@ -117,19 +131,40 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 			s := c.ExpiresAt.Format(dateLayout)
 			expiresAt = &s
 		}
-		cells = append(cells, riskAssessmentCell{
+		ct := certTypes[c.CertificationTypeID]
+
+		cell := riskAssessmentCell{
 			StopSequence:        c.StopSequence,
 			CompanyID:           c.CompanyID,
 			CompanyName:         companyNames[c.CompanyID],
 			CertificationTypeID: c.CertificationTypeID,
-			CertificationCode:   certNames[c.CertificationTypeID],
+			CertificationCode:   ct.Code,
+			CertificationName:   ct.Name,
+			IssuingBody:         ct.IssuingBody,
 			Status:              string(c.Status),
 			Reason:              c.Reason,
 			ExpiresAt:           expiresAt,
 			EvidenceSource:      c.EvidenceSource,
 			AssessedAgainst:     c.AssessedAgainst.Format(dateLayout),
 			Approximate:         c.Approximate,
-		})
+		}
+
+		// detail, ok is false exactly when there is no company_certifications
+		// row at all for this pair — the "unknown" case — so the panel
+		// fields are simply left at their zero values (nil/false) rather
+		// than pointing at a record that doesn't exist.
+		if detail, ok := certDetails[[2]int{c.CompanyID, c.CertificationTypeID}]; ok {
+			id := detail.ID
+			cell.CompanyCertificationID = &id
+			ref := detail.ReferenceNumber
+			cell.ReferenceNumber = &ref
+			cell.IssuedAt = detail.IssuedAt
+			cell.HasDocument = detail.HasDocument
+			cell.DocumentSHA256 = detail.DocumentSHA256
+			cell.DocumentSizeBytes = detail.DocumentSizeBytes
+		}
+
+		cells = append(cells, cell)
 	}
 
 	countByStatus := make(map[string]int, len(result.Summary.CountByStatus))
@@ -189,9 +224,18 @@ func loadLaneStopsForAssessment(laneID int) ([]compliance.Stop, map[int]string, 
 	return stops, names, rows.Err()
 }
 
-func loadRequirementsForAssessment(productID int) ([]compliance.Requirement, map[int]string, error) {
+// certTypeInfo carries the certification_types columns the detail panel
+// needs to display alongside a cell (Stage 3) — separate from
+// compliance.Requirement, which the engine only needs the id from.
+type certTypeInfo struct {
+	Code        string
+	Name        string
+	IssuingBody string
+}
+
+func loadRequirementsForAssessment(productID int) ([]compliance.Requirement, map[int]certTypeInfo, error) {
 	rows, err := db.Query(`
-		SELECT ct.id, ct.code
+		SELECT ct.id, ct.code, ct.name, ct.issuing_body
 		FROM product_requirements pr
 		JOIN certification_types ct ON ct.id = pr.certification_type_id
 		WHERE pr.product_id=$1
@@ -202,22 +246,43 @@ func loadRequirementsForAssessment(productID int) ([]compliance.Requirement, map
 	defer rows.Close()
 
 	var reqs []compliance.Requirement
-	codes := map[int]string{}
+	info := map[int]certTypeInfo{}
 	for rows.Next() {
 		var id int
-		var code string
-		if err := rows.Scan(&id, &code); err != nil {
+		var ct certTypeInfo
+		if err := rows.Scan(&id, &ct.Code, &ct.Name, &ct.IssuingBody); err != nil {
 			return nil, nil, err
 		}
 		reqs = append(reqs, compliance.Requirement{CertificationTypeID: id})
-		codes[id] = code
+		info[id] = ct
 	}
-	return reqs, codes, rows.Err()
+	return reqs, info, rows.Err()
 }
 
-func loadCertRecordsForAssessment(companyIDs []int) ([]compliance.CertRecord, error) {
+// certAssessmentDetail carries the Stage 3 detail-panel fields for one
+// company_certifications row — id, reference number, and document
+// metadata — none of which the compliance engine itself needs to compute
+// a status, so they're kept out of compliance.CertRecord and looked up
+// separately by (company_id, certification_type_id).
+type certAssessmentDetail struct {
+	ID                int
+	ReferenceNumber   string
+	IssuedAt          *string
+	HasDocument       bool
+	DocumentSHA256    *string
+	DocumentSizeBytes *int64
+}
+
+// loadCertRecordsForAssessment returns both the compliance.CertRecord
+// slice AssessLane needs and a side map of the extra per-record detail
+// the Stage 3 UI panel needs. Demo data never has more than one
+// company_certifications row per (company, certification type) pair, so
+// the map's last-write-wins behavior on duplicates is an accepted
+// simplification here rather than replicating AssessLane's own
+// most-recent-record tie-break logic a second time.
+func loadCertRecordsForAssessment(companyIDs []int) ([]compliance.CertRecord, map[[2]int]certAssessmentDetail, error) {
 	if len(companyIDs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	placeholders := make([]string, len(companyIDs))
@@ -227,36 +292,59 @@ func loadCertRecordsForAssessment(companyIDs []int) ([]compliance.CertRecord, er
 		args[i] = id
 	}
 
-	query := `SELECT company_id, certification_type_id, status, issued_at, expires_at, evidence_source, recorded_at
+	query := `SELECT id, company_id, certification_type_id, status, issued_at, expires_at, reference_number,
+	                  evidence_source, recorded_at, document_path, document_sha256, document_size_bytes
 	          FROM company_certifications
 	          WHERE company_id IN (` + strings.Join(placeholders, ",") + `)`
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	var records []compliance.CertRecord
+	details := map[[2]int]certAssessmentDetail{}
 	for rows.Next() {
+		var id int
 		var rec compliance.CertRecord
-		var status string
+		var status, referenceNumber string
 		var issuedAt, expiresAt sql.NullTime
-		if err := rows.Scan(&rec.CompanyID, &rec.CertificationTypeID, &status, &issuedAt, &expiresAt, &rec.EvidenceSource, &rec.RecordedAt); err != nil {
-			return nil, err
+		var documentPath, documentSHA256 sql.NullString
+		var documentSizeBytes sql.NullInt64
+		if err := rows.Scan(
+			&id, &rec.CompanyID, &rec.CertificationTypeID, &status, &issuedAt, &expiresAt, &referenceNumber,
+			&rec.EvidenceSource, &rec.RecordedAt, &documentPath, &documentSHA256, &documentSizeBytes,
+		); err != nil {
+			return nil, nil, err
 		}
 		rec.Held = status == "held"
+
+		detail := certAssessmentDetail{ID: id, ReferenceNumber: referenceNumber}
 		if issuedAt.Valid {
 			t := issuedAt.Time
 			rec.IssuedAt = &t
+			s := t.Format(dateLayout)
+			detail.IssuedAt = &s
 		}
 		if expiresAt.Valid {
 			t := expiresAt.Time
 			rec.ExpiresAt = &t
 		}
+		if documentPath.Valid {
+			detail.HasDocument = true
+			if documentSHA256.Valid {
+				detail.DocumentSHA256 = &documentSHA256.String
+			}
+			if documentSizeBytes.Valid {
+				detail.DocumentSizeBytes = &documentSizeBytes.Int64
+			}
+		}
+
 		records = append(records, rec)
+		details[[2]int{rec.CompanyID, rec.CertificationTypeID}] = detail
 	}
-	return records, rows.Err()
+	return records, details, rows.Err()
 }
 
 // laneIDFromRiskAssessmentPath extracts {id} from
