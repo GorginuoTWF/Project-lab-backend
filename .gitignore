@@ -1,0 +1,22 @@
+# Compiled binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+
+# Local databases / data files
+*.db
+*.sqlite
+*.sqlite3
+
+# Go build/test artifacts
+*.test
+*.out
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

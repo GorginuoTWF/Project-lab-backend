@@ -3,14 +3,19 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
 	_ "github.com/lib/pq"
 	"golang.org/x/crypto/bcrypt"
 )
+
+// minPasswordLength matches the minimum the client-facing forms advertise.
+const minPasswordLength = 6
 
 // ── embedded UI ──────────────────────────────────────────────────────────────
 
@@ -450,15 +455,43 @@ var db *sql.DB
 
 // ── database ──────────────────────────────────────────────────────────────────
 
+// getEnv reads an environment variable, falling back to a default so the
+// server still runs with zero configuration for local development.
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// buildConnStr assembles the Postgres connection string entirely from
+// environment variables (falling back to the previous hardcoded values),
+// so changing database targets no longer requires editing and recompiling
+// this file.
+func buildConnStr() string {
+	host := getEnv("DB_HOST", "localhost")
+	port := getEnv("DB_PORT", "5432")
+	user := getEnv("DB_USER", "postgres")
+	password := getEnv("DB_PASSWORD", "root")
+	dbname := getEnv("DB_NAME", "testdb")
+	sslmode := getEnv("DB_SSLMODE", "disable")
+	return fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+		host, port, user, password, dbname, sslmode,
+	)
+}
+
 func initDB() {
 	var err error
-	connStr := "host=localhost port=5432 user=postgres password=root dbname=testdb sslmode=disable"
-	db, err = sql.Open("postgres", connStr)
+	db, err = sql.Open("postgres", buildConnStr())
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("could not open database connection: %v", err)
 	}
 	if err = db.Ping(); err != nil {
-		log.Fatal(err)
+		log.Fatalf(
+			"could not reach Postgres: %v\ncheck DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME/DB_SSLMODE env vars (or that Postgres is running)",
+			err,
+		)
 	}
 
 	// Create table if not exists
@@ -471,10 +504,46 @@ func initDB() {
 		)
 	`)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("could not create users table: %v", err)
 	}
 
 	log.Println("Connected to database")
+}
+
+// serverError logs the real error server-side and returns a generic message
+// to the client, so internal details (driver errors, schema, etc.) never
+// leak over the wire.
+func serverError(w http.ResponseWriter, context string, err error) {
+	log.Println(context+":", err)
+	http.Error(w, "Internal server error", http.StatusInternalServerError)
+}
+
+// insertUser hashes the password and inserts the row, returning either the
+// created user (password cleared) or a client-safe status/message pair.
+// Shared by registerUser and createUser, which previously duplicated this
+// hash+insert+conflict-check logic.
+func insertUser(name, email, password string) (User, int, string) {
+	hashedPassword, err := hashPassword(password)
+	if err != nil {
+		log.Println("hashPassword error:", err)
+		return User{}, http.StatusInternalServerError, "Failed to process password"
+	}
+
+	var u User
+	u.Name = name
+	u.Email = &email
+	err = db.QueryRow(
+		"INSERT INTO users(name, email, password) VALUES($1, $2, $3) RETURNING id",
+		name, email, hashedPassword,
+	).Scan(&u.ID)
+	if err != nil {
+		if strings.Contains(err.Error(), "unique constraint") {
+			return User{}, http.StatusConflict, "Email already exists"
+		}
+		log.Println("insertUser db error:", err)
+		return User{}, http.StatusInternalServerError, "Failed to create user"
+	}
+	return u, http.StatusCreated, ""
 }
 
 // ── handlers ──────────────────────────────────────────────────────────────────
@@ -508,33 +577,23 @@ func registerUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if user.Email == nil || *user.Email == "" {
+	if user.Email == nil || strings.TrimSpace(*user.Email) == "" {
 		http.Error(w, "Email is required", http.StatusBadRequest)
 		return
 	}
-
-	hashedPassword, err := hashPassword(user.Password)
-	if err != nil {
-		http.Error(w, "Failed to hash password", http.StatusInternalServerError)
+	if len(user.Password) < minPasswordLength {
+		http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 		return
 	}
 
-	err = db.QueryRow(
-		"INSERT INTO users(name, email, password) VALUES($1, $2, $3) RETURNING id",
-		user.Name, *user.Email, hashedPassword,
-	).Scan(&user.ID)
-	if err != nil {
-		if strings.Contains(err.Error(), "unique constraint") {
-			http.Error(w, "Email already exists", http.StatusConflict)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	created, status, errMsg := insertUser(user.Name, *user.Email, user.Password)
+	if errMsg != "" {
+		http.Error(w, errMsg, status)
 		return
 	}
 
-	user.Password = ""
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(user)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(created)
 }
 
 func loginUser(w http.ResponseWriter, r *http.Request) {
@@ -565,7 +624,7 @@ func loginUser(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid email or password", http.StatusUnauthorized)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, "loginUser query", err)
 		return
 	}
 
@@ -575,7 +634,7 @@ func loginUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user.Password = ""
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	json.NewEncoder(w).Encode(map[string]any{
 		"message": "Login successful",
 		"user":    user,
 	})
@@ -592,7 +651,7 @@ func getUsers(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := db.Query("SELECT id, name, email FROM users")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, "getUsers query", err)
 		return
 	}
 	defer rows.Close()
@@ -601,13 +660,13 @@ func getUsers(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var u User
 		if err := rows.Scan(&u.ID, &u.Name, &u.Email); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			serverError(w, "getUsers scan", err)
 			return
 		}
 		users = append(users, u)
 	}
 	if err := rows.Err(); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, "getUsers rows", err)
 		return
 	}
 	json.NewEncoder(w).Encode(users)
@@ -626,32 +685,22 @@ func createUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if u.Email == nil || *u.Email == "" {
+	if u.Email == nil || strings.TrimSpace(*u.Email) == "" {
 		http.Error(w, "Email is required", http.StatusBadRequest)
 		return
 	}
-
-	hashedPassword, err := hashPassword(u.Password)
-	if err != nil {
-		http.Error(w, "Failed to hash password", http.StatusInternalServerError)
+	if len(u.Password) < minPasswordLength {
+		http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 		return
 	}
 
-	err = db.QueryRow(
-		"INSERT INTO users(name, email, password) VALUES($1, $2, $3) RETURNING id",
-		u.Name, *u.Email, hashedPassword,
-	).Scan(&u.ID)
-	if err != nil {
-		if strings.Contains(err.Error(), "unique constraint") {
-			http.Error(w, "Email already exists", http.StatusConflict)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	created, status, errMsg := insertUser(u.Name, *u.Email, u.Password)
+	if errMsg != "" {
+		http.Error(w, errMsg, status)
 		return
 	}
-	u.Password = ""
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(u)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(created)
 }
 
 func updateUser(w http.ResponseWriter, r *http.Request) {
@@ -675,7 +724,7 @@ func updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var args []interface{}
+	var args []any
 	query := "UPDATE users SET name=$1"
 	args = append(args, u.Name)
 
@@ -695,7 +744,7 @@ func updateUser(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Email already exists", http.StatusConflict)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, "updateUser exec", err)
 		return
 	}
 	rowsAffected, _ := result.RowsAffected()
@@ -723,7 +772,7 @@ func deleteUser(w http.ResponseWriter, r *http.Request) {
 
 	result, err := db.Exec("DELETE FROM users WHERE id=$1", id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		serverError(w, "deleteUser exec", err)
 		return
 	}
 	rowsAffected, _ := result.RowsAffected()
@@ -786,6 +835,7 @@ func main() {
 		}
 	})
 
-	log.Println("Auth server running on http://localhost:8080")
-	log.Fatal(http.ListenAndServe(":8080", enableCORS(mux)))
+	port := getEnv("PORT", "8080")
+	log.Println("Auth server running on http://localhost:" + port)
+	log.Fatal(http.ListenAndServe(":"+port, enableCORS(mux)))
 }

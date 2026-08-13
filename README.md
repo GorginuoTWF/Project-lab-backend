@@ -1,113 +1,90 @@
-﻿# Full-Stack User Management Application
+# Full-Stack User Management Application
 
-A complete full-stack application demonstrating the connection between an **Angular 21** frontend, a **Go** backend server, and a **PostgreSQL** database.
+A small full-stack demo pairing a **Go** backend (this repo) with a **PostgreSQL** database, plus its own embedded HTML login/register page served at `/`.
+
+> **Note on the frontend:** there is a separate Angular project (`Project-lab-frontend`) in this workspace. It has grown into its own self-contained "4VISO" prototype with client-side-only data and login — it does **not** currently call this backend's API. This backend is a standalone, working demo of real Postgres + bcrypt authentication and CRUD, usable on its own (via the embedded page at `/`, or directly via the JSON endpoints below).
 
 ## Architecture
 
-\\\
-
-   Angular Frontend       (Port 4200)
-   - User List Display   
-   - Add/Delete Users    
-
-              HTTP (JSON)
-              REST API
-             
-
-   Go Backend Server      (Port 8080)
-   - CRUD Operations     
-   - CORS Enabled        
-   - Database Connection 
-
-              SQL
-             
-             
-
-   PostgreSQL Database    (Port 5432)
-   - Users Table         
-   - User Data Persistence
-
-\\\
+```
+Browser
+  │  HTTP (JSON + the embedded HTML page)
+  ▼
+Go Backend Server        (port 8080, configurable — see below)
+  - Login / register (bcrypt-hashed passwords)
+  - User CRUD (GET/POST /api/users, PUT/DELETE /api/users/{id})
+  - CORS enabled
+  │  SQL
+  ▼
+PostgreSQL Database       (port 5432 by default)
+  - `users` table: id, name, email (unique), password (hashed)
+```
 
 ## Features
 
- **Backend (Go)**
-- RESTful API with full CRUD operations
-- PostgreSQL database integration
-- CORS middleware for cross-origin requests
-- Proper error handling and validation
-- JSON request/response handling
+- RESTful JSON API with full CRUD on `users`
+- Real bcrypt password hashing (registration + login)
+- An embedded, self-contained HTML login/register page served at `/` — no separate frontend required to try it
+- PostgreSQL persistence, CORS enabled for browser clients
+- All connection settings and the listen port are configurable via environment variables (no source edits needed to point at a different database or port)
 
- **Frontend (Angular 21)**
-- Standalone components (modern Angular)
-- HTTP client for API communication
-- Angular signals for reactive state management
-- Two-way data binding with FormsModule
-- Real-time user list updates
+## Quick Start
 
- **Database (PostgreSQL)**
-- Users table with ID and Name fields
-- Persistent data storage
-- Auto-increment ID generation
+### 1. Database setup
 
-## Quick Start (3 Steps)
+See [SETUP.md](SETUP.md) for details. Quick version:
 
-### 1. Database Setup
-See SETUP.md for detailed instructions. Quick version:
-
-\\\sql
+```sql
 CREATE DATABASE testdb;
 \c testdb
-CREATE TABLE users (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL);
-INSERT INTO users (name) VALUES ('Bob'), ('Alice');
-\\\
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT UNIQUE,
+  password TEXT NOT NULL
+);
+```
 
-### 2. Run Backend (Terminal 1)
-\\\powershell
-cd c:\Users\knile\Documents\GO\sample-app
+You don't need to insert rows manually — registering through the UI (or `POST /api/register`) creates them.
+
+### 2. Configure (optional)
+
+The server works with zero configuration against a local Postgres at the defaults below. To point it elsewhere, set any of:
+
+| Variable      | Default     |
+|---------------|-------------|
+| `DB_HOST`     | `localhost` |
+| `DB_PORT`     | `5432`      |
+| `DB_USER`     | `postgres`  |
+| `DB_PASSWORD` | `root`      |
+| `DB_NAME`     | `testdb`    |
+| `DB_SSLMODE`  | `disable`   |
+| `PORT`        | `8080`      |
+
+### 3. Run
+
+```powershell
 go run main.go
-\\\
+```
 
-### 3. Run Frontend (Terminal 2)
-\\\powershell
-cd c:\Users\knile\Documents\GO\sample-app\frontend
-npm install
-npm start
-\\\
-
-Then open: **http://localhost:4200**
+Then open **http://localhost:8080** for the built-in login/register page, or call the JSON API directly (see below).
 
 ## API Endpoints
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | \/api/users\ | Get all users |
-| POST | \/api/users\ | Create user |
-| PUT | \/api/users/{id}\ | Update user |
-| DELETE | \/api/users/{id}\ | Delete user |
-
-## Key Fixes Applied
-
- CORS middleware for cross-origin requests
- Proper JSON Content-Type headers
- Comprehensive error handling
- PostgreSQL database integration
- Frontend HttpClient configuration
- Angular routing and components
- Form handling and data binding
- Real-time state management
+| Method | Endpoint            | Description                        |
+|--------|----------------------|-------------------------------------|
+| POST   | `/api/register`      | Create an account (bcrypt-hashed)   |
+| POST   | `/api/login`         | Log in with email + password        |
+| GET    | `/api/users`         | List users (no passwords returned)  |
+| POST   | `/api/users`         | Create a user                       |
+| PUT    | `/api/users/{id}`    | Update a user's name/email          |
+| DELETE | `/api/users/{id}`    | Delete a user                       |
 
 ## Technologies
 
-- **Frontend**: Angular 21, TypeScript, RxJS
-- **Backend**: Go 1.21+
+- **Backend**: Go 1.25, `database/sql` + `lib/pq`, `golang.org/x/crypto/bcrypt`
 - **Database**: PostgreSQL 12+
-- **Build**: Angular CLI, npm, Go toolchain
 
 ## Troubleshooting
 
-See SETUP.md for detailed troubleshooting guide.
-
----
-
-For complete setup and troubleshooting, see **SETUP.md**
+See [SETUP.md](SETUP.md) and [RUN.md](RUN.md) for detailed setup and troubleshooting guides. See [MISTAKES_FIXED.md](MISTAKES_FIXED.md) for the historical log of issues fixed while this project was first built.
