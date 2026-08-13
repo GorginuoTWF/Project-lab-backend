@@ -997,11 +997,10 @@ func main() {
 		http.MethodGet:  listCompanyCertifications,
 		http.MethodPost: createCompanyCertification,
 	})))
-	mux.HandleFunc("/api/company-certifications/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
-		http.MethodGet:    getCompanyCertification,
-		http.MethodPut:    updateCompanyCertification,
-		http.MethodDelete: deleteCompanyCertification,
-	})))
+	// Trailing-slash route dispatches on path shape first: "/{id}" (plain
+	// CRUD) vs "/{id}/document" (file download) need telling apart before
+	// method dispatch can happen — see dispatchCompanyCertificationSubroute.
+	mux.HandleFunc("/api/company-certifications/", requireAuth(dispatchCompanyCertificationSubroute))
 
 	// Lanes — owner-scoped (see lanes.go). /api/lanes/{id}/stops,
 	// /api/lanes/{id}/stops/{stopId} and /api/lanes/{id}/risk-assessment

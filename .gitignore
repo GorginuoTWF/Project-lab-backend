@@ -23,3 +23,10 @@ Thumbs.db
 
 # Secrets — JWT_SECRET, DB credentials
 .env
+
+# Certificate/evidence document storage (see certificate_documents.go) —
+# uploaded files live on disk outside the repo, DB stores path + metadata
+# only. demo-evidence/ is the deliberate exception: five generated SAMPLE
+# certificates committed so the document-viewing feature has something to
+# show out of the box (see migrations/0012_seed_certification_documents.sql).
+/evidence-storage/

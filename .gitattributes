@@ -1,0 +1,11 @@
+# core.autocrlf is on for this repo (Windows dev environment), which
+# rewrites LF -> CRLF on checkout for anything Git treats as text. A PDF's
+# byte length is baked into its own /Length fields and (for demo-evidence/)
+# into a SHA-256 hardcoded in migrations/0012 — a silent CRLF rewrite would
+# corrupt the file and break that checksum on every future clone/checkout.
+# Marking PDFs (and generic binaries) explicitly binary disables all
+# newline conversion for them, regardless of the user-level autocrlf
+# setting.
+*.pdf -text diff=off
+*.exe binary
+*.dll binary

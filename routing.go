@@ -65,3 +65,34 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}
 }
+
+// dispatchCompanyCertificationSubroute handles everything under
+// "/api/company-certifications/" that isn't the bare "/{id}" resource:
+// currently just "/{id}/document", mirroring dispatchLaneSubroute's
+// shape-then-method dispatch.
+func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/company-certifications/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	parts := strings.Split(trimmed, "/")
+
+	switch len(parts) {
+	case 1:
+		// /api/company-certifications/{id}
+		dispatchByMethod(map[string]http.HandlerFunc{
+			http.MethodGet:    getCompanyCertification,
+			http.MethodPut:    updateCompanyCertification,
+			http.MethodDelete: deleteCompanyCertification,
+		})(w, r)
+	case 2:
+		if parts[1] != "document" {
+			http.NotFound(w, r)
+			return
+		}
+		// /api/company-certifications/{id}/document
+		dispatchByMethod(map[string]http.HandlerFunc{
+			http.MethodGet: serveCertificationDocument,
+		})(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}

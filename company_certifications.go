@@ -19,6 +19,20 @@ type CompanyCertification struct {
 	EvidenceSource      string  `json:"evidence_source"`
 	RecordedBy          *int    `json:"recorded_by"`
 	RecordedAt          string  `json:"recorded_at"`
+
+	// Document fields are all-or-nothing (see migration 0011): either every
+	// one of them is set, or the record has no attached file at all. The
+	// DB never holds file bytes, only this metadata — see
+	// certificate_documents.go for how document_path is resolved to an
+	// actual file on disk. HasDocument is a convenience flag for callers
+	// (the frontend detail panel, the lane-card summary in Stage 4) that
+	// don't need the raw path/checksum, just "is there something to open".
+	DocumentMimeType   *string `json:"document_mime_type"`
+	DocumentSizeBytes  *int64  `json:"document_size_bytes"`
+	DocumentSHA256     *string `json:"document_sha256"`
+	DocumentUploadedBy *int    `json:"document_uploaded_by"`
+	DocumentUploadedAt *string `json:"document_uploaded_at"`
+	HasDocument        bool    `json:"has_document"`
 }
 
 const dateLayout = "2006-01-02"
@@ -29,7 +43,9 @@ func listCompanyCertifications(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	query := `SELECT id, company_id, certification_type_id, status, issued_at, expires_at,
-	                  reference_number, evidence_source, recorded_by, recorded_at
+	                  reference_number, evidence_source, recorded_by, recorded_at,
+	                  document_path, document_mime_type, document_size_bytes, document_sha256,
+	                  document_uploaded_by, document_uploaded_at
 	           FROM company_certifications`
 	var args []any
 	if companyIDStr := r.URL.Query().Get("company_id"); companyIDStr != "" {
@@ -101,7 +117,9 @@ func getCompanyCertification(w http.ResponseWriter, r *http.Request) {
 	}
 
 	row := db.QueryRow(`SELECT id, company_id, certification_type_id, status, issued_at, expires_at,
-	                            reference_number, evidence_source, recorded_by, recorded_at
+	                            reference_number, evidence_source, recorded_by, recorded_at,
+	                            document_path, document_mime_type, document_size_bytes, document_sha256,
+	                            document_uploaded_by, document_uploaded_at
 	                     FROM company_certifications WHERE id=$1`, id)
 	cc, err := scanCompanyCertification(row)
 	if err != nil {
@@ -214,11 +232,21 @@ func scanCompanyCertification(row rowScanner) (CompanyCertification, error) {
 	var issuedAt, expiresAt sql.NullTime
 	var recordedBy sql.NullInt64
 	var recordedAt time.Time
+	// documentPath is deliberately not exposed on the struct/JSON — the
+	// frontend fetches the file through GET .../document rather than
+	// being handed a server filesystem path. It's only scanned here to
+	// derive HasDocument.
+	var documentPath, documentMimeType, documentSHA256 sql.NullString
+	var documentSizeBytes sql.NullInt64
+	var documentUploadedBy sql.NullInt64
+	var documentUploadedAt sql.NullTime
 
 	err := row.Scan(
 		&cc.ID, &cc.CompanyID, &cc.CertificationTypeID, &cc.Status,
 		&issuedAt, &expiresAt, &cc.ReferenceNumber, &cc.EvidenceSource,
 		&recordedBy, &recordedAt,
+		&documentPath, &documentMimeType, &documentSizeBytes, &documentSHA256,
+		&documentUploadedBy, &documentUploadedAt,
 	)
 	if err != nil {
 		return CompanyCertification{}, err
@@ -237,5 +265,26 @@ func scanCompanyCertification(row rowScanner) (CompanyCertification, error) {
 		cc.RecordedBy = &id
 	}
 	cc.RecordedAt = recordedAt.Format(time.RFC3339)
+
+	if documentPath.Valid {
+		cc.HasDocument = true
+		if documentMimeType.Valid {
+			cc.DocumentMimeType = &documentMimeType.String
+		}
+		if documentSizeBytes.Valid {
+			cc.DocumentSizeBytes = &documentSizeBytes.Int64
+		}
+		if documentSHA256.Valid {
+			cc.DocumentSHA256 = &documentSHA256.String
+		}
+		if documentUploadedBy.Valid {
+			id := int(documentUploadedBy.Int64)
+			cc.DocumentUploadedBy = &id
+		}
+		if documentUploadedAt.Valid {
+			s := documentUploadedAt.Time.Format(time.RFC3339)
+			cc.DocumentUploadedAt = &s
+		}
+	}
 	return cc, nil
 }
