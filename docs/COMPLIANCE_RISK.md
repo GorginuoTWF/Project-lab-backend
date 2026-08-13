@@ -178,9 +178,9 @@ number come from" separately.
 
 ---
 
-## Demo data (`migrations/0009_seed_demo_data.sql`)
+## Demo data (`migrations/0009_seed_demo_data.sql`, `0010_seed_expiring_soon_company.sql`)
 
-One lane, four stops, one status each — login `compliance-demo@example.com` /
+One lane, five stops, one status each — login `compliance-demo@example.com` /
 `compliance-demo-2026` (seed-only credential, safe in version control):
 
 1. **Alpha Pharma Manufacturing** (manufacturer) — holds GDP, valid through 2027 → `valid`
@@ -189,7 +189,143 @@ One lane, four stops, one status each — login `compliance-demo@example.com` /
 3. **Gamma Freight Carrier** (carrier) — no record at all → `unknown`
 4. **Delta Regional Distributor** (distributor) — explicitly confirmed to not hold GDP →
    `not_held`
+5. **Epsilon Cross-Dock Hub** (warehouse) — holds GDP, valid *on* arrival but lapses within
+   the warning window shortly after → `expiring_soon`
 
 Verified end to end against the real Postgres instance after applying the migration: logging
 in as the demo user and calling `GET /api/lanes/{id}/risk-assessment` returns exactly this
 sequence of statuses, with `worst_stop_sequence` correctly pointing at stop 2 (Beta, `expired`).
+
+---
+
+## Certificate evidence documents
+
+A `company_certifications` row is a claim; nothing before this stage let anyone check the
+claim against an actual document. Migration `0011_certification_documents.sql` extends the
+table with an attached-file record, **all-or-nothing** by a `CHECK` constraint — a row either
+has a complete document (path, MIME type, size, SHA-256 checksum, who/when uploaded) or none
+of those columns at all:
+
+```sql
+-- migrations/0011_certification_documents.sql
+ALTER TABLE company_certifications
+    ADD COLUMN document_path TEXT,
+    ADD COLUMN document_mime_type TEXT,
+    ADD COLUMN document_size_bytes BIGINT,
+    ADD COLUMN document_sha256 TEXT,
+    ADD COLUMN document_uploaded_by INTEGER REFERENCES users(id),
+    ADD COLUMN document_uploaded_at TIMESTAMPTZ;
+```
+
+The database never stores file bytes, only this metadata. Files live on disk under
+`EVIDENCE_ROOT` (env var, defaults to `.`), which `certificate_documents.go` resolves
+`document_path` against — `resolveEvidencePath` re-checks the resolved absolute path still
+falls under that root before serving anything, so a corrupted or malicious `document_path`
+can't walk the response outside the storage directory. `evidence-storage/` (gitignored —
+anything genuinely uploaded through the app) and `demo-evidence/` (committed — the five
+generated SAMPLE certificates below) are the two directories this applies to today.
+
+**The checksum is not decorative.** It is computed once, at the moment a file is attached,
+and never silently recomputed. If the file on disk is later swapped or corrupted independently
+of this record — by a bug, a bad deploy, or someone editing the filesystem directly — a
+re-check of the stored SHA-256 against the file's actual bytes will disagree, and that
+disagreement is the proof the document isn't the one that was originally reviewed. This is
+the same property a real regulator's registry entry is supposed to give you: the certificate
+you're looking at is the certificate that was actually issued, not something that arrived at
+that filename later.
+
+`GET /api/company-certifications/{id}/document` serves the file (`requireAuth`, the stored
+MIME type, and the traversal guard above). It returns a plain 404 both when the id doesn't
+exist and when the record exists but has no document — the caller (the `/compliance-report`
+detail panel) is expected to tell those apart using `has_document` from the risk-assessment
+response rather than parsing the 404 body.
+
+### Five SAMPLE certificates, one per status (`tools/gencerts`, `migrations/0012`)
+
+`tools/gencerts` (`go run ./tools/gencerts`) hand-writes raw PDF bytes — no third-party
+library — for four of the five statuses; the fifth (`unknown`) is deliberately left with no
+document at all, since "unknown" *is* the absence of a record, not a record with a missing
+file. Every generated PDF carries a large diagonal **SAMPLE — NOT A REAL CERTIFICATE**
+watermark, a fictional site name/address, and the fields a real Belgian GDP certificate or
+statement carries: certificate/reference number, issuing body (FAGG/AFMPS), scope,
+inspection/issue/expiry dates, and references to Directive 2001/83/EC and the GDP guideline
+2013/C 343/01.
+
+| Status | Company | Document |
+|---|---|---|
+| `valid` | Alpha Pharma Manufacturing | `demo-evidence/gdp-alpha-valid.pdf` |
+| `expiring_soon` | Epsilon Cross-Dock Hub | `demo-evidence/gdp-epsilon-expiring-soon.pdf` |
+| `expired` | Beta Cold Warehouse | `demo-evidence/gdp-beta-expired.pdf` |
+| `not_held` | Delta Regional Distributor | `demo-evidence/gdp-delta-statement-of-non-compliance.pdf` (a statement of non-compliance, not a certificate) |
+| `unknown` | Gamma Freight Carrier | *(none — no `company_certifications` row exists at all)* |
+
+Migration `0012_seed_certification_documents.sql` attaches the four files' exact size and
+SHA-256 (verified independently with `sha256sum`, not just trusted from the generator) to
+their rows, and upgrades Delta's `reference_number`/`evidence_source` from a bare "phone
+audit" note to match what its actual statement document says. All company names here are
+fictional — none of the five samples names a real company, including the negative-status
+ones.
+
+One repo-hygiene note worth recording: this repository has `core.autocrlf` on, which rewrites
+line endings on checkout for anything Git treats as text. A PDF's own internal `/Length`
+fields, and the SHA-256 hardcoded in migration 0012, both depend on the file's exact bytes —
+a silent CRLF rewrite would corrupt every sample and invalidate every checksum on the next
+clone. `.gitattributes` marks `*.pdf -text` specifically to prevent this; it was caught by
+diffing the staged blob's hash against the hardcoded one before committing, not by inspection.
+
+---
+
+## Correspondence with the real EU registry (EudraGMDP)
+
+This model was built to mirror how the EU's actual GMP/GDP compliance record-keeping works,
+not invented from scratch:
+
+- **[EudraGMDP](https://eudragmdp.ema.europa.eu/)** is the European Medicines Agency's public
+  database of manufacturing, import, and wholesale distribution authorisations, GMP/GDP
+  certificates, and statements of non-compliance, published by EU/EEA national competent
+  authorities (for Belgium, FAGG/AFMPS) after an inspection.
+- Inspections are governed by **Directive 2001/83/EC** and, for distribution specifically,
+  the **[Guidelines of 5 November 2013 on Good Distribution Practice of medicinal products
+  for human use (2013/C 343/01)](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=OJ:C:2013:343:TOC)**
+  — the same two references printed on every generated sample certificate above.
+- Critically, a competent authority's inspection produces one of exactly two outcomes: **a
+  certificate** (compliant) or **a statement of non-compliance** (inspected, found lacking).
+  Both are real, positive, dated records. Neither of them is what it means for a site to
+  simply have *no entry in the registry at all* — that third state (never inspected, or the
+  record hasn't been published) is not a verdict of any kind, just an absence.
+
+This maps directly onto the three non-time-based statuses this system already had, without
+needing a redesign:
+
+| EudraGMDP concept | This system |
+|---|---|
+| Certificate on file, inspection passed | `company_certifications.status = 'held'` → `valid` / `expiring_soon` / `expired` depending on dates |
+| Statement of non-compliance on file | `company_certifications.status = 'not_held'` → `not_held` |
+| No registry entry for this site at all | No `company_certifications` row → `unknown` |
+
+The `unknown` status was designed, in the earlier compliance work, specifically to never be
+read as either good or bad — see "The five statuses" above. That design decision turns out to
+be the correct mirror of EudraGMDP's own structure: an absent registry entry is not evidence
+that a site failed an inspection, only evidence that no publishable inspection outcome exists
+yet. Collapsing it into `not_held` would misrepresent "nobody has looked" as "somebody looked
+and said no" — exactly the distinction the Stage 3 detail panel now states explicitly for
+`unknown` cells, instead of rendering an empty document viewer.
+
+### Known limitations, stated plainly
+
+- **The certification catalog is not access-controlled beyond authentication.** `companies`,
+  `certification_types`, `products`, and `company_certifications` — including its attached
+  documents — have no owner column; any authenticated user can read, create, or edit any
+  record, including certifications for companies they have no real relationship to. This
+  matches the pre-existing access model from `feature/compliance-risk` (see "Endpoints"
+  above) and was not changed here, but it's worth stating outright: this is a shared-editing
+  prototype, not a permissioned compliance system. A real deployment would need per-company
+  or per-organization write scoping before this could hold anything but demo data.
+- **No assessment history is retained.** `GET /api/lanes/{id}/risk-assessment` is computed
+  fresh on every call from the current state of `company_certifications` — there is no
+  snapshot of what a lane's compliance status *was* on a past date, no audit trail of when a
+  status changed, and no record of who viewed or acted on a given assessment. If a
+  certificate expires between two calls, the second call simply reports the new status with
+  no trace of the first. A real GDP compliance tool would need to retain assessment history
+  for exactly the same reason the checksum exists: to prove what was known and when, after
+  the fact.
