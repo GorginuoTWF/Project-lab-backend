@@ -1,0 +1,224 @@
+package compliance
+
+import (
+	"testing"
+	"time"
+)
+
+func d(s string) time.Time {
+	t, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+func dp(s string) *time.Time {
+	t := d(s)
+	return &t
+}
+
+const gdp = 1 // arbitrary certification_type_id used throughout
+
+func TestAssessLane_AllFiveStatuses(t *testing.T) {
+	arrival := "2026-06-15"
+	window := 30 * 24 * time.Hour
+
+	cases := []struct {
+		name     string
+		record   *CertRecord // nil = no record at all
+		expected Status
+	}{
+		{
+			name:     "valid: expires comfortably after arrival + window",
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")},
+			expected: StatusValid,
+		},
+		{
+			name:     "expiring_soon: valid on arrival, expires within window after",
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-20")},
+			expected: StatusExpiringSoon,
+		},
+		{
+			name:     "expired: expires before arrival",
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")},
+			expected: StatusExpired,
+		},
+		{
+			name:     "not_held: explicit confirmation of absence",
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: false},
+			expected: StatusNotHeld,
+		},
+		{
+			name:     "unknown: no record on file",
+			record:   nil,
+			expected: StatusUnknown,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var records []CertRecord
+			if tc.record != nil {
+				records = append(records, *tc.record)
+			}
+			stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp(arrival)}}
+			reqs := []Requirement{{CertificationTypeID: gdp}}
+
+			result := AssessLane(stops, reqs, records, d("2026-06-01"), window)
+
+			if len(result.Cells) != 1 {
+				t.Fatalf("expected 1 cell, got %d", len(result.Cells))
+			}
+			if got := result.Cells[0].Status; got != tc.expected {
+				t.Errorf("status = %q, want %q", got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestAssessLane_ValidTodayButExpiresBeforeArrival_IsNotValid(t *testing.T) {
+	// A certificate that reads as fine "today" but has already lapsed by
+	// the time the shipment actually reaches this stop must not be
+	// reported as valid — this is the whole point of assessing against
+	// the arrival date instead of today.
+	today := d("2026-06-01")
+	arrival := dp("2026-06-20")
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-10")}}
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: arrival}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+
+	result := AssessLane(stops, reqs, records, today, 30*24*time.Hour)
+
+	if got := result.Cells[0].Status; got == StatusValid {
+		t.Errorf("status = %q, must not be valid (expires before arrival)", got)
+	}
+	if got := result.Cells[0].Status; got != StatusExpired {
+		t.Errorf("status = %q, want %q", got, StatusExpired)
+	}
+}
+
+func TestAssessLane_NoRecordAtAll_IsUnknownNotNotHeld(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+
+	result := AssessLane(stops, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if got := result.Cells[0].Status; got != StatusUnknown {
+		t.Errorf("status = %q, want %q (absence of a row must not read as a confirmed non-hold)", got, StatusUnknown)
+	}
+}
+
+func TestAssessLane_ExplicitNotHeldRecord_IsNotHeldNotUnknown(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: false, EvidenceSource: "audit call 2026-05-01"}}
+
+	result := AssessLane(stops, reqs, records, d("2026-06-01"), 30*24*time.Hour)
+
+	if got := result.Cells[0].Status; got != StatusNotHeld {
+		t.Errorf("status = %q, want %q (a confirmed absence must be reported, not hidden behind unknown)", got, StatusNotHeld)
+	}
+}
+
+func TestAssessLane_HeldRecordWithoutExpiry_IsUnknownNotValid(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: nil}}
+
+	result := AssessLane(stops, reqs, records, d("2026-06-01"), 30*24*time.Hour)
+
+	if got := result.Cells[0].Status; got != StatusUnknown {
+		t.Errorf("status = %q, want %q (an unverifiable expiry is not enough to call it valid)", got, StatusUnknown)
+	}
+}
+
+func TestAssessLane_ExpiresExactlyOnArrivalDay(t *testing.T) {
+	// Documented boundary choice: expires_at is the last valid day, so
+	// expiring exactly on the arrival date still covers that stop —
+	// falls into expiring_soon, not expired.
+	arrival := dp("2026-06-15")
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-15")}}
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: arrival}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+
+	result := AssessLane(stops, reqs, records, d("2026-06-01"), 30*24*time.Hour)
+
+	if got := result.Cells[0].Status; got == StatusExpired {
+		t.Errorf("status = %q, expiring exactly on the arrival day must not read as already expired", got)
+	}
+	if got := result.Cells[0].Status; got != StatusExpiringSoon {
+		t.Errorf("status = %q, want %q", got, StatusExpiringSoon)
+	}
+}
+
+func TestAssessLane_NoStopsAndNoRequirements_DoesNotPanic(t *testing.T) {
+	result := AssessLane(nil, nil, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if len(result.Cells) != 0 {
+		t.Errorf("expected 0 cells, got %d", len(result.Cells))
+	}
+	if result.Summary.TotalCells != 0 {
+		t.Errorf("expected TotalCells = 0, got %d", result.Summary.TotalCells)
+	}
+	if result.Summary.UnknownCount != 0 {
+		t.Errorf("expected UnknownCount = 0, got %d", result.Summary.UnknownCount)
+	}
+	if result.Summary.WorstStopSequence != nil {
+		t.Errorf("expected no worst stop, got %v", *result.Summary.WorstStopSequence)
+	}
+}
+
+func TestAssessLane_MissingArrivalDate_FallsBackToDepartureAndMarksApproximate(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: nil}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")}}
+	departure := d("2026-06-01")
+
+	result := AssessLane(stops, reqs, records, departure, 30*24*time.Hour)
+
+	if !result.Cells[0].Approximate {
+		t.Error("expected Approximate = true when expected_arrival is missing")
+	}
+	if !result.Cells[0].AssessedAgainst.Equal(departure) {
+		t.Errorf("AssessedAgainst = %v, want departure date %v", result.Cells[0].AssessedAgainst, departure)
+	}
+}
+
+func TestAssessLane_UnknownNeverCountedAsWorstStatus(t *testing.T) {
+	// A lane where every cell is unknown must not report a "worst status"
+	// of valid by coincidence of the zero value, nor should the unknown
+	// cells get folded into the worst-stop ranking at all.
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}, {CertificationTypeID: 2}}
+
+	result := AssessLane(stops, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if result.Summary.UnknownCount != 2 {
+		t.Errorf("UnknownCount = %d, want 2", result.Summary.UnknownCount)
+	}
+	if result.Summary.WorstStopSequence != nil {
+		t.Errorf("expected no worst stop identified when everything is unknown, got %v", *result.Summary.WorstStopSequence)
+	}
+}
+
+func TestAssessLane_WorstStopIdentifiesTheMostSevereStop(t *testing.T) {
+	stops := []Stop{
+		{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")},
+		{Sequence: 2, CompanyID: 2, ExpectedArrival: dp("2026-06-20")},
+	}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+	records := []CertRecord{
+		{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")}, // valid
+		{CompanyID: 2, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")}, // expired
+	}
+
+	result := AssessLane(stops, reqs, records, d("2026-06-01"), 30*24*time.Hour)
+
+	if result.Summary.WorstStopSequence == nil || *result.Summary.WorstStopSequence != 2 {
+		t.Errorf("expected worst stop = 2, got %v", result.Summary.WorstStopSequence)
+	}
+	if result.Summary.WorstStatus != StatusExpired {
+		t.Errorf("WorstStatus = %q, want %q", result.Summary.WorstStatus, StatusExpired)
+	}
+}
