@@ -505,17 +505,9 @@ func initDB() {
 		)
 	}
 
-	// Create table if not exists
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS users (
-			id SERIAL PRIMARY KEY,
-			name TEXT NOT NULL,
-			email TEXT UNIQUE,
-			password TEXT NOT NULL
-		)
-	`)
-	if err != nil {
-		log.Fatalf("could not create users table: %v", err)
+	migrationsDir := getEnv("MIGRATIONS_DIR", "migrations")
+	if err := runMigrations(db, migrationsDir); err != nil {
+		log.Fatalf("could not apply migrations: %v", err)
 	}
 
 	log.Println("Connected to database")
