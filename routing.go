@@ -21,8 +21,9 @@ func dispatchByMethod(byMethod map[string]http.HandlerFunc) http.HandlerFunc {
 
 // dispatchLaneSubroute handles everything under "/api/lanes/" that isn't
 // the bare collection route: "/{id}", "/{id}/stops", "/{id}/stops/{stopId}",
-// and "/{id}/risk-assessment" all share this prefix and need to be told
-// apart by shape before method dispatch can happen.
+// "/{id}/legs", "/{id}/legs/{legId}", and "/{id}/risk-assessment" all share
+// this prefix and need to be told apart by shape before method dispatch
+// can happen.
 func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/lanes/")
 	trimmed = strings.TrimSuffix(trimmed, "/")
@@ -44,6 +45,12 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 				http.MethodGet:  listLaneStops,
 				http.MethodPost: createLaneStop,
 			})(w, r)
+		case "legs":
+			// /api/lanes/{id}/legs
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodGet:  listLaneLegs,
+				http.MethodPost: createLaneLeg,
+			})(w, r)
 		case "risk-assessment":
 			// /api/lanes/{id}/risk-assessment
 			dispatchByMethod(map[string]http.HandlerFunc{
@@ -53,14 +60,20 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 		}
 	case 3:
-		if parts[1] != "stops" {
+		switch parts[1] {
+		case "stops":
+			// /api/lanes/{id}/stops/{stopId}
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodDelete: deleteLaneStop,
+			})(w, r)
+		case "legs":
+			// /api/lanes/{id}/legs/{legId}
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodDelete: deleteLaneLeg,
+			})(w, r)
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		// /api/lanes/{id}/stops/{stopId}
-		dispatchByMethod(map[string]http.HandlerFunc{
-			http.MethodDelete: deleteLaneStop,
-		})(w, r)
 	default:
 		http.NotFound(w, r)
 	}

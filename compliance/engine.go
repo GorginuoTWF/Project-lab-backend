@@ -37,9 +37,52 @@ type Stop struct {
 	ExpectedArrival *time.Time
 }
 
-// Requirement is one product_requirements row.
+// Leg is one lane_legs row — the transport connecting stop N and stop N+1.
+// CarrierCompanyID is nil when no carrier has been assigned to this leg
+// (the carrier is itself a companies row, same catalog stops use).
+// ExpectedArrival is the arrival time at the destination-side stop (N+1) —
+// what leg-scoped certifications are assessed against, mirroring
+// Stop.ExpectedArrival's own semantics.
+type Leg struct {
+	Sequence         int
+	CarrierCompanyID *int
+	TransportMode    string
+	ExpectedArrival  *time.Time
+}
+
+// RequirementScope controls whether a product_requirements row applies to
+// stops, legs, or both — see Requirement.AppliesTo.
+type RequirementScope string
+
+const (
+	ScopeStop RequirementScope = "stop"
+	ScopeLeg  RequirementScope = "leg"
+	ScopeBoth RequirementScope = "both"
+)
+
+// Requirement is one product_requirements row. AppliesTo's zero value ("")
+// behaves identically to ScopeStop, so every pre-existing call site (and
+// every test in engine_test.go, none of which set AppliesTo) keeps
+// working unchanged — this field is additive, not a breaking change to
+// the type. TransportMode, when non-empty, additionally restricts a
+// leg-scoped requirement to legs using that exact transport mode (e.g. a
+// requirement that only applies to "Air Hub" legs); stop-scoped
+// requirements ignore it entirely.
 type Requirement struct {
 	CertificationTypeID int
+	AppliesTo           RequirementScope
+	TransportMode       string
+}
+
+func (r Requirement) appliesToStops() bool {
+	return r.AppliesTo == "" || r.AppliesTo == ScopeStop || r.AppliesTo == ScopeBoth
+}
+
+func (r Requirement) appliesToLeg(leg Leg) bool {
+	if r.AppliesTo != ScopeLeg && r.AppliesTo != ScopeBoth {
+		return false
+	}
+	return r.TransportMode == "" || r.TransportMode == leg.TransportMode
 }
 
 // CellAssessment is the result for a single (stop, required certification) pair.
@@ -55,21 +98,45 @@ type CellAssessment struct {
 	Approximate         bool      // true when the stop had no expected_arrival and the lane's departure date was used instead
 }
 
-// Summary aggregates a lane's cells. UnknownCount is tracked separately
-// from CountByStatus's other entries on purpose — callers must not fold it
-// into either a "good" or "bad" reading (see the package doc above).
+// LegCellAssessment mirrors CellAssessment for a (leg, required
+// certification) pair. CarrierCompanyID is nil exactly when the leg has
+// no carrier assigned — the same "the record itself doesn't exist"
+// pattern the compliance model has used since feature/compliance-risk, so
+// this reads as unknown rather than any kind of confirmed absence.
+type LegCellAssessment struct {
+	LegSequence         int
+	CarrierCompanyID    *int
+	CertificationTypeID int
+	Status              Status
+	Reason              string
+	ExpiresAt           *time.Time
+	EvidenceSource      string
+	AssessedAgainst     time.Time
+	Approximate         bool
+}
+
+// Summary aggregates a lane's stop AND leg cells together — a leg cell
+// counts toward CountByStatus/UnknownCount/TotalCells exactly like a stop
+// cell does, and can become the worst entry, same as the task requires
+// ("плечо... должно... попадать в сводку"). UnknownCount is tracked
+// separately from CountByStatus's other entries on purpose — callers must
+// not fold it into either a "good" or "bad" reading (see the package doc
+// above).
 type Summary struct {
 	CountByStatus     map[Status]int
-	WorstStopSequence *int // nil if no stop reached expiring_soon/expired/not_held
+	WorstStopSequence *int   // set only when WorstEntityType == "stop"
+	WorstLegSequence  *int   // set only when WorstEntityType == "leg"
+	WorstEntityType   string // "stop" | "leg" | "" if nothing exceeded valid
 	WorstStatus       Status
 	UnknownCount      int
 	TotalCells        int
 }
 
-// Assessment is the full result of AssessLane.
+// Assessment is the full result of AssessLane / AssessLaneWithLegs.
 type Assessment struct {
-	Cells   []CellAssessment
-	Summary Summary
+	Cells    []CellAssessment
+	LegCells []LegCellAssessment
+	Summary  Summary
 }
 
 // severity ranks statuses for "which stop is worst" purposes. StatusUnknown
@@ -97,13 +164,42 @@ var severity = map[Status]int{
 //
 // assessedAgainst per stop is ExpectedArrival when present; otherwise it
 // falls back to plannedDeparture and the cell is marked Approximate.
+//
+// AssessLane itself only ever assesses stops — it is kept as a thin
+// legs=nil wrapper around AssessLaneWithLegs so every pre-existing
+// caller/test (none of which know about legs) keeps working unchanged.
 func AssessLane(stops []Stop, requirements []Requirement, records []CertRecord, plannedDeparture time.Time, expiringSoonWindow time.Duration) Assessment {
+	return AssessLaneWithLegs(stops, nil, requirements, records, plannedDeparture, expiringSoonWindow)
+}
+
+// AssessLaneWithLegs is AssessLane extended to also assess the legs
+// connecting consecutive stops. A carrier company is checked against
+// leg-scoped requirements exactly the way a stop's company is checked
+// against stop-scoped ones — same five statuses, same "absence of a row
+// is unknown, not not_held" rule, same latestRecordByCompanyAndType
+// lookup (a carrier is a company like any other, so no separate index is
+// needed).
+func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, records []CertRecord, plannedDeparture time.Time, expiringSoonWindow time.Duration) Assessment {
 	latest := latestRecordByCompanyAndType(records)
 
 	cells := make([]CellAssessment, 0, len(stops)*len(requirements))
+	legCells := make([]LegCellAssessment, 0, len(legs)*len(requirements))
 	counts := make(map[Status]int)
-	var worstSeq *int
+	var worstStopSeq, worstLegSeq *int
+	var worstEntityType string
 	worstStatus := StatusValid
+
+	considerWorst := func(status Status, entityType string, stopSeq, legSeq *int) {
+		if status == StatusUnknown {
+			return
+		}
+		if severity[status] > severity[worstStatus] {
+			worstStatus = status
+			worstEntityType = entityType
+			worstStopSeq = stopSeq
+			worstLegSeq = legSeq
+		}
+	}
 
 	for _, stop := range stops {
 		assessAgainst := plannedDeparture
@@ -114,29 +210,48 @@ func AssessLane(stops []Stop, requirements []Requirement, records []CertRecord, 
 		}
 
 		for _, req := range requirements {
+			if !req.appliesToStops() {
+				continue
+			}
 			cell := assessCell(stop, req, latest, assessAgainst, approximate, expiringSoonWindow)
 			cells = append(cells, cell)
 			counts[cell.Status]++
+			seq := stop.Sequence
+			considerWorst(cell.Status, "stop", &seq, nil)
+		}
+	}
 
-			if cell.Status == StatusUnknown {
+	for _, leg := range legs {
+		assessAgainst := plannedDeparture
+		approximate := true
+		if leg.ExpectedArrival != nil {
+			assessAgainst = *leg.ExpectedArrival
+			approximate = false
+		}
+
+		for _, req := range requirements {
+			if !req.appliesToLeg(leg) {
 				continue
 			}
-			if severity[cell.Status] > severity[worstStatus] {
-				worstStatus = cell.Status
-				seq := stop.Sequence
-				worstSeq = &seq
-			}
+			cell := assessLegCell(leg, req, latest, assessAgainst, approximate, expiringSoonWindow)
+			legCells = append(legCells, cell)
+			counts[cell.Status]++
+			seq := leg.Sequence
+			considerWorst(cell.Status, "leg", nil, &seq)
 		}
 	}
 
 	return Assessment{
-		Cells: cells,
+		Cells:    cells,
+		LegCells: legCells,
 		Summary: Summary{
 			CountByStatus:     counts,
-			WorstStopSequence: worstSeq,
+			WorstStopSequence: worstStopSeq,
+			WorstLegSequence:  worstLegSeq,
+			WorstEntityType:   worstEntityType,
 			WorstStatus:       worstStatus,
 			UnknownCount:      counts[StatusUnknown],
-			TotalCells:        len(cells),
+			TotalCells:        len(cells) + len(legCells),
 		},
 	}
 }
@@ -166,6 +281,58 @@ func assessCell(stop Stop, req Requirement, latest map[[2]int]CertRecord, assess
 	case record.ExpiresAt.Before(assessAgainst):
 		cell.Status = StatusExpired
 		cell.Reason = "expires before this stop's arrival date"
+		cell.ExpiresAt = record.ExpiresAt
+		cell.EvidenceSource = record.EvidenceSource
+	case !record.ExpiresAt.After(assessAgainst.Add(expiringSoonWindow)):
+		cell.Status = StatusExpiringSoon
+		cell.Reason = "still valid on arrival but expires within the warning window afterward"
+		cell.ExpiresAt = record.ExpiresAt
+		cell.EvidenceSource = record.EvidenceSource
+	default:
+		cell.Status = StatusValid
+		cell.Reason = "covers the arrival date with a comfortable margin"
+		cell.ExpiresAt = record.ExpiresAt
+		cell.EvidenceSource = record.EvidenceSource
+	}
+	return cell
+}
+
+// assessLegCell mirrors assessCell for a leg. A leg with no carrier
+// assigned reports unknown for every requirement scoped to it — the same
+// "no record to check" outcome a stop gets when its company has no
+// confirmation on file, just one level earlier (there isn't even a
+// company to look up yet).
+func assessLegCell(leg Leg, req Requirement, latest map[[2]int]CertRecord, assessAgainst time.Time, approximate bool, expiringSoonWindow time.Duration) LegCellAssessment {
+	cell := LegCellAssessment{
+		LegSequence:         leg.Sequence,
+		CarrierCompanyID:    leg.CarrierCompanyID,
+		CertificationTypeID: req.CertificationTypeID,
+		AssessedAgainst:     assessAgainst,
+		Approximate:         approximate,
+	}
+
+	if leg.CarrierCompanyID == nil {
+		cell.Status = StatusUnknown
+		cell.Reason = "no carrier assigned to this leg"
+		return cell
+	}
+
+	record, found := latest[[2]int{*leg.CarrierCompanyID, req.CertificationTypeID}]
+	switch {
+	case !found:
+		cell.Status = StatusUnknown
+		cell.Reason = "no confirmation record on file for this carrier and certification"
+	case !record.Held:
+		cell.Status = StatusNotHeld
+		cell.Reason = "confirmed: carrier does not hold this certification"
+		cell.EvidenceSource = record.EvidenceSource
+	case record.ExpiresAt == nil:
+		cell.Status = StatusUnknown
+		cell.Reason = "certification is on file but has no recorded expiry date"
+		cell.EvidenceSource = record.EvidenceSource
+	case record.ExpiresAt.Before(assessAgainst):
+		cell.Status = StatusExpired
+		cell.Reason = "expires before this leg's arrival date"
 		cell.ExpiresAt = record.ExpiresAt
 		cell.EvidenceSource = record.EvidenceSource
 	case !record.ExpiresAt.After(assessAgainst.Add(expiringSoonWindow)):

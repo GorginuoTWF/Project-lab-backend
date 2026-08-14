@@ -202,6 +202,139 @@ func TestAssessLane_UnknownNeverCountedAsWorstStatus(t *testing.T) {
 	}
 }
 
+// ── Legs (feature/carrier-compliance) ───────────────────────────────────
+
+func companyID(id int) *int { return &id }
+
+func TestAssessLaneWithLegs_LegScopedRequirement_GivesSameFiveStatusesAsStop(t *testing.T) {
+	// "плечо с перевозчиком без нужного сертификата должно давать тот же
+	// набор статусов, что и остановка" — a leg-scoped requirement must
+	// reach every one of the five statuses exactly like a stop-scoped one
+	// does, driven by the same cert-record shape.
+	arrival := "2026-06-15"
+	window := 30 * 24 * time.Hour
+
+	cases := []struct {
+		name     string
+		record   *CertRecord
+		expected Status
+	}{
+		{"valid", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")}, StatusValid},
+		{"expiring_soon", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-20")}, StatusExpiringSoon},
+		{"expired", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")}, StatusExpired},
+		{"not_held", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: false}, StatusNotHeld},
+		{"unknown: no record", nil, StatusUnknown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var records []CertRecord
+			if tc.record != nil {
+				records = append(records, *tc.record)
+			}
+			legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Air Hub", ExpectedArrival: dp(arrival)}}
+			reqs := []Requirement{{CertificationTypeID: gdp, AppliesTo: ScopeLeg}}
+
+			result := AssessLaneWithLegs(nil, legs, reqs, records, d("2026-06-01"), window)
+
+			if len(result.Cells) != 0 {
+				t.Errorf("expected 0 stop cells for a leg-only requirement, got %d", len(result.Cells))
+			}
+			if len(result.LegCells) != 1 {
+				t.Fatalf("expected 1 leg cell, got %d", len(result.LegCells))
+			}
+			if got := result.LegCells[0].Status; got != tc.expected {
+				t.Errorf("status = %q, want %q", got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestAssessLaneWithLegs_LegCellsCountTowardSummary(t *testing.T) {
+	// "...и попадать в сводку" — a leg cell must be counted exactly like a
+	// stop cell in CountByStatus/UnknownCount/TotalCells, and be eligible
+	// to become the worst entry.
+	legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Air Hub", ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp, AppliesTo: ScopeLeg}}
+	records := []CertRecord{{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")}} // expired
+
+	result := AssessLaneWithLegs(nil, legs, reqs, records, d("2026-06-01"), 30*24*time.Hour)
+
+	if result.Summary.TotalCells != 1 {
+		t.Errorf("TotalCells = %d, want 1", result.Summary.TotalCells)
+	}
+	if result.Summary.CountByStatus[StatusExpired] != 1 {
+		t.Errorf("CountByStatus[expired] = %d, want 1", result.Summary.CountByStatus[StatusExpired])
+	}
+	if result.Summary.WorstEntityType != "leg" {
+		t.Errorf("WorstEntityType = %q, want %q", result.Summary.WorstEntityType, "leg")
+	}
+	if result.Summary.WorstLegSequence == nil || *result.Summary.WorstLegSequence != 1 {
+		t.Errorf("WorstLegSequence = %v, want 1", result.Summary.WorstLegSequence)
+	}
+	if result.Summary.WorstStatus != StatusExpired {
+		t.Errorf("WorstStatus = %q, want %q", result.Summary.WorstStatus, StatusExpired)
+	}
+}
+
+func TestAssessLaneWithLegs_NoCarrierAssigned_IsUnknown(t *testing.T) {
+	legs := []Leg{{Sequence: 1, CarrierCompanyID: nil, TransportMode: "Air Hub", ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp, AppliesTo: ScopeLeg}}
+
+	result := AssessLaneWithLegs(nil, legs, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if got := result.LegCells[0].Status; got != StatusUnknown {
+		t.Errorf("status = %q, want %q (no carrier assigned)", got, StatusUnknown)
+	}
+}
+
+func TestAssessLaneWithLegs_StopScopedRequirement_NeverProducesALegCell(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Air Hub", ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}} // AppliesTo zero value == stop-only
+
+	result := AssessLaneWithLegs(stops, legs, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if len(result.Cells) != 1 {
+		t.Errorf("expected 1 stop cell, got %d", len(result.Cells))
+	}
+	if len(result.LegCells) != 0 {
+		t.Errorf("expected 0 leg cells for a stop-only requirement, got %d", len(result.LegCells))
+	}
+}
+
+func TestAssessLaneWithLegs_BothScopedRequirement_ProducesOneCellEach(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Air Hub", ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp, AppliesTo: ScopeBoth}}
+
+	result := AssessLaneWithLegs(stops, legs, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if len(result.Cells) != 1 {
+		t.Errorf("expected 1 stop cell, got %d", len(result.Cells))
+	}
+	if len(result.LegCells) != 1 {
+		t.Errorf("expected 1 leg cell, got %d", len(result.LegCells))
+	}
+	if result.Summary.TotalCells != 2 {
+		t.Errorf("TotalCells = %d, want 2", result.Summary.TotalCells)
+	}
+}
+
+func TestAssessLaneWithLegs_TransportModeRestrictsRequirement(t *testing.T) {
+	// A requirement scoped to legs AND restricted to "Air Hub" must not
+	// apply to a ground leg at all — not even as an unknown cell, since
+	// the requirement plain doesn't apply to this leg.
+	legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Ground/Reefer", ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp, AppliesTo: ScopeLeg, TransportMode: "Air Hub"}}
+
+	result := AssessLaneWithLegs(nil, legs, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if len(result.LegCells) != 0 {
+		t.Errorf("expected 0 leg cells (transport mode mismatch), got %d", len(result.LegCells))
+	}
+}
+
 func TestAssessLane_WorstStopIdentifiesTheMostSevereStop(t *testing.T) {
 	stops := []Stop{
 		{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")},

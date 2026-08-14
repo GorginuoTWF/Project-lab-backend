@@ -7,10 +7,27 @@ import (
 	"strings"
 )
 
+// ProductRequirement is one product_requirements row. AppliesTo is "stop",
+// "leg", or "both" (see migrations/0015); TransportMode, when non-empty,
+// further restricts a leg-scoped requirement to legs using that exact
+// transport mode (e.g. an air-cargo-specific certification that a ground
+// leg is never checked against).
+type ProductRequirement struct {
+	CertificationTypeID int    `json:"certification_type_id"`
+	AppliesTo           string `json:"applies_to"`
+	TransportMode       string `json:"transport_mode"`
+}
+
 type Product struct {
-	ID                           int    `json:"id"`
-	Name                         string `json:"name"`
-	RequiredCertificationTypeIDs []int  `json:"required_certification_type_ids"`
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+	// RequiredCertificationTypeIDs is a derived convenience view of
+	// Requirements (every requirement's CertificationTypeID, regardless of
+	// scope) — kept for existing callers that only ever needed "which
+	// certification types this product requires" without caring where
+	// they apply. New code should prefer Requirements.
+	RequiredCertificationTypeIDs []int                `json:"required_certification_type_ids"`
+	Requirements                 []ProductRequirement `json:"requirements"`
 }
 
 func listProducts(w http.ResponseWriter, r *http.Request) {
@@ -34,12 +51,10 @@ func listProducts(w http.ResponseWriter, r *http.Request) {
 	rows.Close()
 
 	for i := range products {
-		reqIDs, err := requirementIDsForProduct(products[i].ID)
-		if err != nil {
+		if err := loadRequirementsInto(&products[i]); err != nil {
 			serverError(w, "listProducts requirements", err)
 			return
 		}
-		products[i].RequiredCertificationTypeIDs = reqIDs
 	}
 	json.NewEncoder(w).Encode(products)
 }
@@ -61,8 +76,12 @@ func createProduct(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "createProduct insert", err)
 		return
 	}
-	if err := syncProductRequirements(p.ID, p.RequiredCertificationTypeIDs); err != nil {
+	if err := syncProductRequirements(p.ID, normalizeRequirements(p)); err != nil {
 		serverError(w, "createProduct requirements", err)
+		return
+	}
+	if err := loadRequirementsInto(&p); err != nil {
+		serverError(w, "createProduct reload requirements", err)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
@@ -87,12 +106,10 @@ func getProduct(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "getProduct query", err)
 		return
 	}
-	reqIDs, err := requirementIDsForProduct(p.ID)
-	if err != nil {
+	if err := loadRequirementsInto(&p); err != nil {
 		serverError(w, "getProduct requirements", err)
 		return
 	}
-	p.RequiredCertificationTypeIDs = reqIDs
 	json.NewEncoder(w).Encode(p)
 }
 
@@ -123,11 +140,15 @@ func updateProduct(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Product not found", http.StatusNotFound)
 		return
 	}
-	if err := syncProductRequirements(id, p.RequiredCertificationTypeIDs); err != nil {
+	if err := syncProductRequirements(id, normalizeRequirements(p)); err != nil {
 		serverError(w, "updateProduct requirements", err)
 		return
 	}
 	p.ID = id
+	if err := loadRequirementsInto(&p); err != nil {
+		serverError(w, "updateProduct reload requirements", err)
+		return
+	}
 	json.NewEncoder(w).Encode(p)
 }
 
@@ -150,29 +171,65 @@ func deleteProduct(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func requirementIDsForProduct(productID int) ([]int, error) {
-	rows, err := db.Query("SELECT certification_type_id FROM product_requirements WHERE product_id=$1 ORDER BY certification_type_id", productID)
+// loadRequirementsInto populates both p.Requirements and the derived
+// p.RequiredCertificationTypeIDs from the database.
+func loadRequirementsInto(p *Product) error {
+	reqs, err := requirementsForProduct(p.ID)
+	if err != nil {
+		return err
+	}
+	p.Requirements = reqs
+	ids := make([]int, len(reqs))
+	for i, req := range reqs {
+		ids[i] = req.CertificationTypeID
+	}
+	p.RequiredCertificationTypeIDs = ids
+	return nil
+}
+
+func requirementsForProduct(productID int) ([]ProductRequirement, error) {
+	rows, err := db.Query(
+		"SELECT certification_type_id, applies_to, transport_mode FROM product_requirements WHERE product_id=$1 ORDER BY certification_type_id",
+		productID,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	ids := []int{}
+	reqs := []ProductRequirement{}
 	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
+		var req ProductRequirement
+		if err := rows.Scan(&req.CertificationTypeID, &req.AppliesTo, &req.TransportMode); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		reqs = append(reqs, req)
 	}
-	return ids, rows.Err()
+	return reqs, rows.Err()
 }
 
-// syncProductRequirements replaces the full set of required certification
-// types for a product — same delete-then-reinsert pattern as the rest of
-// this codebase uses for other many-to-many relationships, rather than
+// normalizeRequirements fills in Requirements from the legacy
+// RequiredCertificationTypeIDs list when a caller only sent that (every
+// pre-existing caller of createProduct/updateProduct) — synthesized
+// requirements default to AppliesTo="stop" with no transport_mode
+// restriction, i.e. exactly today's behavior. A caller sending
+// Requirements explicitly always wins.
+func normalizeRequirements(p Product) []ProductRequirement {
+	if len(p.Requirements) > 0 {
+		return p.Requirements
+	}
+	reqs := make([]ProductRequirement, 0, len(p.RequiredCertificationTypeIDs))
+	for _, ctID := range p.RequiredCertificationTypeIDs {
+		reqs = append(reqs, ProductRequirement{CertificationTypeID: ctID, AppliesTo: "stop"})
+	}
+	return reqs
+}
+
+// syncProductRequirements replaces the full set of requirements for a
+// product — same delete-then-reinsert pattern as the rest of this
+// codebase uses for other many-to-many relationships, rather than
 // diffing individual rows.
-func syncProductRequirements(productID int, certificationTypeIDs []int) error {
+func syncProductRequirements(productID int, requirements []ProductRequirement) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -181,10 +238,14 @@ func syncProductRequirements(productID int, certificationTypeIDs []int) error {
 		tx.Rollback()
 		return err
 	}
-	for _, ctID := range certificationTypeIDs {
+	for _, req := range requirements {
+		appliesTo := req.AppliesTo
+		if appliesTo == "" {
+			appliesTo = "stop"
+		}
 		if _, err := tx.Exec(
-			"INSERT INTO product_requirements(product_id, certification_type_id) VALUES($1, $2)",
-			productID, ctID,
+			"INSERT INTO product_requirements(product_id, certification_type_id, applies_to, transport_mode) VALUES($1, $2, $3, $4)",
+			productID, req.CertificationTypeID, appliesTo, req.TransportMode,
 		); err != nil {
 			tx.Rollback()
 			return err

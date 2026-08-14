@@ -44,20 +44,66 @@ type riskAssessmentCell struct {
 	DocumentSizeBytes      *int64  `json:"document_size_bytes"`
 }
 
+// riskAssessmentLeg is the wire shape for one lane_legs row on its own —
+// separate from riskAssessmentLegCell, since a leg can legitimately have
+// zero applicable requirements (e.g. no leg-scoped requirement matches its
+// transport mode) and still needs to be shown between its two stops with
+// its carrier and transport mode (Stage 6 of CARRIER_COMPLIANCE_PROMPT.md).
+type riskAssessmentLeg struct {
+	Sequence              int     `json:"sequence"`
+	FromStopSequence      int     `json:"from_stop_sequence"`
+	ToStopSequence        int     `json:"to_stop_sequence"`
+	CarrierCompanyID      *int    `json:"carrier_company_id"`
+	CarrierCompanyName    *string `json:"carrier_company_name"`
+	TransportMode         string  `json:"transport_mode"`
+	ExpectedDurationHours float64 `json:"expected_duration_hours"`
+	ExpectedArrival       *string `json:"expected_arrival"`
+}
+
+// riskAssessmentLegCell mirrors riskAssessmentCell for a (leg x
+// requirement) pair — same detail-panel fields, same "unknown means no
+// carrier or no record" semantics, just keyed on LegSequence instead of
+// StopSequence.
+type riskAssessmentLegCell struct {
+	LegSequence         int     `json:"leg_sequence"`
+	CarrierCompanyID    *int    `json:"carrier_company_id"`
+	CarrierCompanyName  *string `json:"carrier_company_name"`
+	CertificationTypeID int     `json:"certification_type_id"`
+	CertificationCode   string  `json:"certification_code"`
+	CertificationName   string  `json:"certification_name"`
+	IssuingBody         string  `json:"issuing_body"`
+	Status              string  `json:"status"`
+	Reason              string  `json:"reason"`
+	ExpiresAt           *string `json:"expires_at"`
+	EvidenceSource      string  `json:"evidence_source"`
+	AssessedAgainst     string  `json:"assessed_against"`
+	Approximate         bool    `json:"approximate"`
+
+	CompanyCertificationID *int    `json:"company_certification_id"`
+	ReferenceNumber        *string `json:"reference_number"`
+	HasDocument            bool    `json:"has_document"`
+	DocumentSHA256         *string `json:"document_sha256"`
+	DocumentSizeBytes      *int64  `json:"document_size_bytes"`
+}
+
 type riskAssessmentSummary struct {
 	CountByStatus     map[string]int `json:"count_by_status"`
 	WorstStopSequence *int           `json:"worst_stop_sequence"`
+	WorstLegSequence  *int           `json:"worst_leg_sequence"`
+	WorstEntityType   string         `json:"worst_entity_type"`
 	WorstStatus       string         `json:"worst_status"`
 	UnknownCount      int            `json:"unknown_count"`
 	TotalCells        int            `json:"total_cells"`
 }
 
 type riskAssessmentResponse struct {
-	LaneID                 int                   `json:"lane_id"`
-	ProductID              *int                  `json:"product_id"`
-	ExpiringSoonWindowDays int                   `json:"expiring_soon_window_days"`
-	Cells                  []riskAssessmentCell  `json:"cells"`
-	Summary                riskAssessmentSummary `json:"summary"`
+	LaneID                 int                     `json:"lane_id"`
+	ProductID              *int                    `json:"product_id"`
+	ExpiringSoonWindowDays int                     `json:"expiring_soon_window_days"`
+	Cells                  []riskAssessmentCell    `json:"cells"`
+	Legs                   []riskAssessmentLeg     `json:"legs"`
+	LegCells               []riskAssessmentLegCell `json:"leg_cells"`
+	Summary                riskAssessmentSummary   `json:"summary"`
 }
 
 func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +142,12 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	legs, legRows, err := loadLaneLegsForAssessment(laneID)
+	if err != nil {
+		serverError(w, "getLaneRiskAssessment load legs", err)
+		return
+	}
+
 	var requirements []compliance.Requirement
 	certTypes := map[int]certTypeInfo{}
 	if lane.ProductID != nil {
@@ -106,9 +158,17 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	companyIDs := make([]int, 0, len(stops))
+	// Carriers are companies too, so the same latestRecordByCompanyAndType
+	// lookup the engine uses for stop companies covers leg carriers as
+	// well — the two just need to be loaded into the same companyIDs set.
+	companyIDs := make([]int, 0, len(stops)+len(legs))
 	for _, s := range stops {
 		companyIDs = append(companyIDs, s.CompanyID)
+	}
+	for _, l := range legs {
+		if l.CarrierCompanyID != nil {
+			companyIDs = append(companyIDs, *l.CarrierCompanyID)
+		}
 	}
 	records, certDetails, err := loadCertRecordsForAssessment(companyIDs)
 	if err != nil {
@@ -122,7 +182,7 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result := compliance.AssessLane(stops, requirements, records, departure, time.Duration(windowDays)*24*time.Hour)
+	result := compliance.AssessLaneWithLegs(stops, legs, requirements, records, departure, time.Duration(windowDays)*24*time.Hour)
 
 	cells := make([]riskAssessmentCell, 0, len(result.Cells))
 	for _, c := range result.Cells {
@@ -167,6 +227,54 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		cells = append(cells, cell)
 	}
 
+	// carrierNames is keyed by leg sequence, not company id, since
+	// legRows already carries the joined company name per leg — reused
+	// below for the leg cells too so a second join/lookup isn't needed.
+	carrierNamesByLeg := make(map[int]*string, len(legRows))
+	for _, l := range legRows {
+		carrierNamesByLeg[l.Sequence] = l.CarrierCompanyName
+	}
+
+	legCells := make([]riskAssessmentLegCell, 0, len(result.LegCells))
+	for _, c := range result.LegCells {
+		var expiresAt *string
+		if c.ExpiresAt != nil {
+			s := c.ExpiresAt.Format(dateLayout)
+			expiresAt = &s
+		}
+		ct := certTypes[c.CertificationTypeID]
+
+		cell := riskAssessmentLegCell{
+			LegSequence:         c.LegSequence,
+			CarrierCompanyID:    c.CarrierCompanyID,
+			CarrierCompanyName:  carrierNamesByLeg[c.LegSequence],
+			CertificationTypeID: c.CertificationTypeID,
+			CertificationCode:   ct.Code,
+			CertificationName:   ct.Name,
+			IssuingBody:         ct.IssuingBody,
+			Status:              string(c.Status),
+			Reason:              c.Reason,
+			ExpiresAt:           expiresAt,
+			EvidenceSource:      c.EvidenceSource,
+			AssessedAgainst:     c.AssessedAgainst.Format(dateLayout),
+			Approximate:         c.Approximate,
+		}
+
+		if c.CarrierCompanyID != nil {
+			if detail, ok := certDetails[[2]int{*c.CarrierCompanyID, c.CertificationTypeID}]; ok {
+				id := detail.ID
+				cell.CompanyCertificationID = &id
+				ref := detail.ReferenceNumber
+				cell.ReferenceNumber = &ref
+				cell.HasDocument = detail.HasDocument
+				cell.DocumentSHA256 = detail.DocumentSHA256
+				cell.DocumentSizeBytes = detail.DocumentSizeBytes
+			}
+		}
+
+		legCells = append(legCells, cell)
+	}
+
 	countByStatus := make(map[string]int, len(result.Summary.CountByStatus))
 	for status, count := range result.Summary.CountByStatus {
 		countByStatus[string(status)] = count
@@ -177,9 +285,13 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		ProductID:              lane.ProductID,
 		ExpiringSoonWindowDays: windowDays,
 		Cells:                  cells,
+		Legs:                   legRows,
+		LegCells:               legCells,
 		Summary: riskAssessmentSummary{
 			CountByStatus:     countByStatus,
 			WorstStopSequence: result.Summary.WorstStopSequence,
+			WorstLegSequence:  result.Summary.WorstLegSequence,
+			WorstEntityType:   result.Summary.WorstEntityType,
 			WorstStatus:       string(result.Summary.WorstStatus),
 			UnknownCount:      result.Summary.UnknownCount,
 			TotalCells:        result.Summary.TotalCells,
@@ -224,6 +336,64 @@ func loadLaneStopsForAssessment(laneID int) ([]compliance.Stop, map[int]string, 
 	return stops, names, rows.Err()
 }
 
+// loadLaneLegsForAssessment returns both the compliance.Leg slice
+// AssessLaneWithLegs needs and the display-oriented riskAssessmentLeg rows
+// (with the carrier's resolved name) — a leg with zero applicable
+// requirements still needs to show up in the response (Stage 6 of
+// CARRIER_COMPLIANCE_PROMPT.md), which is why this is a separate list
+// from the per-requirement leg cells built in getLaneRiskAssessment.
+func loadLaneLegsForAssessment(laneID int) ([]compliance.Leg, []riskAssessmentLeg, error) {
+	rows, err := db.Query(`
+		SELECT ll.sequence, ll.from_stop_sequence, ll.to_stop_sequence, ll.carrier_company_id,
+		       ll.transport_mode, ll.expected_duration_hours, ll.expected_arrival, c.name
+		FROM lane_legs ll
+		LEFT JOIN companies c ON c.id = ll.carrier_company_id
+		WHERE ll.lane_id=$1
+		ORDER BY ll.sequence`, laneID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	var legs []compliance.Leg
+	var legRows []riskAssessmentLeg
+	for rows.Next() {
+		var sequence, fromSeq, toSeq int
+		var carrierCompanyID sql.NullInt64
+		var transportMode string
+		var durationHours float64
+		var expectedArrival sql.NullTime
+		var carrierName sql.NullString
+		if err := rows.Scan(&sequence, &fromSeq, &toSeq, &carrierCompanyID, &transportMode, &durationHours, &expectedArrival, &carrierName); err != nil {
+			return nil, nil, err
+		}
+
+		leg := compliance.Leg{Sequence: sequence, TransportMode: transportMode}
+		row := riskAssessmentLeg{
+			Sequence: sequence, FromStopSequence: fromSeq, ToStopSequence: toSeq,
+			TransportMode: transportMode, ExpectedDurationHours: durationHours,
+		}
+		if carrierCompanyID.Valid {
+			id := int(carrierCompanyID.Int64)
+			leg.CarrierCompanyID = &id
+			row.CarrierCompanyID = &id
+		}
+		if carrierName.Valid {
+			row.CarrierCompanyName = &carrierName.String
+		}
+		if expectedArrival.Valid {
+			t := expectedArrival.Time
+			leg.ExpectedArrival = &t
+			s := t.Format(dateLayout)
+			row.ExpectedArrival = &s
+		}
+
+		legs = append(legs, leg)
+		legRows = append(legRows, row)
+	}
+	return legs, legRows, rows.Err()
+}
+
 // certTypeInfo carries the certification_types columns the detail panel
 // needs to display alongside a cell (Stage 3) — separate from
 // compliance.Requirement, which the engine only needs the id from.
@@ -235,7 +405,7 @@ type certTypeInfo struct {
 
 func loadRequirementsForAssessment(productID int) ([]compliance.Requirement, map[int]certTypeInfo, error) {
 	rows, err := db.Query(`
-		SELECT ct.id, ct.code, ct.name, ct.issuing_body
+		SELECT ct.id, ct.code, ct.name, ct.issuing_body, pr.applies_to, pr.transport_mode
 		FROM product_requirements pr
 		JOIN certification_types ct ON ct.id = pr.certification_type_id
 		WHERE pr.product_id=$1
@@ -250,10 +420,15 @@ func loadRequirementsForAssessment(productID int) ([]compliance.Requirement, map
 	for rows.Next() {
 		var id int
 		var ct certTypeInfo
-		if err := rows.Scan(&id, &ct.Code, &ct.Name, &ct.IssuingBody); err != nil {
+		var appliesTo, transportMode string
+		if err := rows.Scan(&id, &ct.Code, &ct.Name, &ct.IssuingBody, &appliesTo, &transportMode); err != nil {
 			return nil, nil, err
 		}
-		reqs = append(reqs, compliance.Requirement{CertificationTypeID: id})
+		reqs = append(reqs, compliance.Requirement{
+			CertificationTypeID: id,
+			AppliesTo:           compliance.RequirementScope(appliesTo),
+			TransportMode:       transportMode,
+		})
 		info[id] = ct
 	}
 	return reqs, info, rows.Err()
