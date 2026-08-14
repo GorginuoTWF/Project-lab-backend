@@ -146,6 +146,22 @@ requirement that "expires before arrival" must not read as `valid`. This was res
 - expires **exactly on** the arrival date → counts as still covering it (inclusive boundary:
   `expires_at` is the certificate's last valid day) → `expiring_soon`, not `expired`.
 
+### A sixth outcome: certificates not required
+
+Every cell so far assumes a requirement exists to check against. `feature/product-catalog`
+adds a real catalog (migrations `0017`/`0018`) where several products — plain packaging
+cartons, printed materials, an empty backhaul container — genuinely require nothing at all.
+That is not the same thing as `unknown` (a gap that should be filled) or a lane with an
+uninteresting `valid` summary (something was checked and found fine) — it's a third,
+independent state: nothing needed checking in the first place.
+
+`Summary.NoRequirements` (`no_requirements` in the JSON response) makes this explicit rather
+than letting the caller infer it from `total_cells == 0`, which is ambiguous — that count is
+also `0` whenever no product has been picked yet. A lane whose product has zero
+`product_requirements` rows reports `no_requirements: true` with an empty `cells`/`leg_cells`,
+zero `unknown_count`, and `worst_status: "valid"` — a clean, green summary, not an error or a
+disguised gap.
+
 ### Summary and the worst stop
 
 `Summary.CountByStatus` tallies every status; `UnknownCount` is also broken out on its own.
@@ -240,6 +256,48 @@ exist and when the record exists but has no document — the caller (the `/compl
 detail panel) is expected to tell those apart using `has_document` from the risk-assessment
 response rather than parsing the 404 body.
 
+### Uploading a document (`POST /api/company-certifications/{id}/document`)
+
+A `multipart/form-data` upload, behind `requireAuth`, scoped to an existing
+`company_certifications` row (the certification's own status/dates/reference number are set
+separately through the existing `POST`/`PUT /api/company-certifications` endpoints — this one
+only ever touches the six `document_*` columns). Every requirement below is deliberate, not
+incidental:
+
+- **The client's filename is never used for anything** — not the storage path, not even
+  recorded. The stored filename is the file's own SHA-256 hex digest (`<checksum>.pdf`),
+  computed server-side after the upload is fully read into memory. Re-uploading
+  byte-identical content lands on the same path — an overwrite that changes nothing.
+- **File type is determined by signature, not by the client's `Content-Type` header or file
+  extension**, both of which a client fully controls and neither of which is trustworthy.
+  The upload is checked for the literal `%PDF-` magic bytes at the start of the content;
+  anything else is rejected with `400`, regardless of what the client claimed it was.
+- **Size is capped at 10 MiB**, enforced via `http.MaxBytesReader` before the body is read
+  into memory — an oversized upload fails fast with `413`, not after already having been
+  buffered.
+- **The checksum is computed server-side, from the bytes actually received** — never trusted
+  from the client — and stored alongside size, uploader (`document_uploaded_by`, from the
+  authenticated request, not client-supplied), and timestamp.
+- **Storage is outside the repository** (`evidence-storage/`, gitignored, under
+  `EVIDENCE_ROOT`) and files are written `0644` — readable and writable, never executable —
+  and are only ever read back through `serveCertificationDocument`'s `http.ServeFile`. Nothing
+  in this codebase ever interprets or executes an uploaded file's contents.
+- **Replacing a document is an overwrite of the row's metadata, not a version history.**
+  Uploading a new file for a row that already has one updates `document_path`/`document_sha256`/
+  etc. to point at the new file; the *previous* file is left on disk, unreferenced, rather than
+  deleted. This was a deliberate choice over building a real version table: a mistaken replace
+  doesn't destroy the prior evidence outright (the old bytes are still recoverable from
+  `evidence-storage/` by anyone with filesystem access), but there is no in-app history or list
+  of prior versions — only "whatever the row currently points to". A production system handling
+  genuine compliance evidence would need real version tracking; this doesn't have it.
+
+**Stated plainly, as the task asked:** this upload endpoint has no per-role or per-company
+restriction. Any authenticated user can attach a document — asserting compliance evidence — to
+any company's certification record, including companies they have no real relationship to.
+Nothing here checks "is the uploader affiliated with this company"; there is no such concept in
+the schema. This matches the pre-existing access model the rest of `company_certifications`
+already has (see "Known limitations" below), extended to file uploads without being narrowed.
+
 ### Five SAMPLE certificates, one per status (`tools/gencerts`, `migrations/0012`)
 
 `tools/gencerts` (`go run ./tools/gencerts`) hand-writes raw PDF bytes — no third-party
@@ -315,8 +373,9 @@ and said no" — exactly the distinction the Stage 3 detail panel now states exp
 
 - **The certification catalog is not access-controlled beyond authentication.** `companies`,
   `certification_types`, `products`, and `company_certifications` — including its attached
-  documents — have no owner column; any authenticated user can read, create, or edit any
-  record, including certifications for companies they have no real relationship to. This
+  documents and, as of `feature/product-catalog`, **document uploads** — have no owner column;
+  any authenticated user can read, create, edit, or attach evidence to any record, including
+  certifications for companies they have no real relationship to. This
   matches the pre-existing access model from `feature/compliance-risk` (see "Endpoints"
   above) and was not changed here, but it's worth stating outright: this is a shared-editing
   prototype, not a permissioned compliance system. A real deployment would need per-company

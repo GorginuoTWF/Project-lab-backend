@@ -103,7 +103,8 @@ func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request
 		}
 		// /api/company-certifications/{id}/document
 		dispatchByMethod(map[string]http.HandlerFunc{
-			http.MethodGet: serveCertificationDocument,
+			http.MethodGet:  serveCertificationDocument,
+			http.MethodPost: uploadCertificationDocument,
 		})(w, r)
 	default:
 		http.NotFound(w, r)
