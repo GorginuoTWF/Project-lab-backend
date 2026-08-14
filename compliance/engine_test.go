@@ -335,6 +335,49 @@ func TestAssessLaneWithLegs_TransportModeRestrictsRequirement(t *testing.T) {
 	}
 }
 
+// ── No requirements (feature/product-catalog) ───────────────────────────
+
+func TestAssessLane_NoRequirements_IsAThirdOutcomeNotUnknownOrError(t *testing.T) {
+	// A product that genuinely requires nothing (e.g. plain packaging
+	// cartons) must report a clean, green summary — not zero cells that
+	// happen to look the same as "nothing was assessed", and definitely
+	// not any unknown cells (there's nothing to be unknown about).
+	stops := []Stop{
+		{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")},
+		{Sequence: 2, CompanyID: 2, ExpectedArrival: dp("2026-06-20")},
+	}
+	legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Ground/Reefer", ExpectedArrival: dp("2026-06-17")}}
+
+	result := AssessLaneWithLegs(stops, legs, nil, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if !result.Summary.NoRequirements {
+		t.Error("expected NoRequirements = true when zero requirements are passed in")
+	}
+	if len(result.Cells) != 0 || len(result.LegCells) != 0 {
+		t.Errorf("expected 0 cells of any kind, got %d stop cells and %d leg cells", len(result.Cells), len(result.LegCells))
+	}
+	if result.Summary.UnknownCount != 0 {
+		t.Errorf("UnknownCount = %d, want 0 — nothing to check means nothing unknown either", result.Summary.UnknownCount)
+	}
+	if result.Summary.WorstStatus != StatusValid {
+		t.Errorf("WorstStatus = %q, want %q (a clean summary, not an error state)", result.Summary.WorstStatus, StatusValid)
+	}
+	if result.Summary.WorstEntityType != "" {
+		t.Errorf("expected no worst entity identified, got %q", result.Summary.WorstEntityType)
+	}
+}
+
+func TestAssessLane_HasRequirements_NoRequirementsIsFalse(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+
+	result := AssessLaneWithLegs(stops, nil, reqs, nil, d("2026-06-01"), 30*24*time.Hour)
+
+	if result.Summary.NoRequirements {
+		t.Error("expected NoRequirements = false when requirements are present")
+	}
+}
+
 func TestAssessLane_WorstStopIdentifiesTheMostSevereStop(t *testing.T) {
 	stops := []Stop{
 		{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")},

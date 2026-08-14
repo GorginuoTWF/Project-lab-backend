@@ -130,6 +130,15 @@ type Summary struct {
 	WorstStatus       Status
 	UnknownCount      int
 	TotalCells        int
+	// NoRequirements is true when the caller passed zero requirements —
+	// e.g. a product whose catalog entry genuinely has nothing to check
+	// (feature/product-catalog, Stage 3). This is its own third outcome,
+	// deliberately distinct from both "valid" (checked, found fine) and
+	// "unknown" (should have been checked, wasn't) — TotalCells == 0 alone
+	// is ambiguous between "nothing to check" and "nothing was assessed
+	// for some other reason", so callers must read this flag rather than
+	// infer it from a zero count.
+	NoRequirements bool
 }
 
 // Assessment is the full result of AssessLane / AssessLaneWithLegs.
@@ -252,6 +261,7 @@ func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, re
 			WorstStatus:       worstStatus,
 			UnknownCount:      counts[StatusUnknown],
 			TotalCells:        len(cells) + len(legCells),
+			NoRequirements:    len(requirements) == 0,
 		},
 	}
 }

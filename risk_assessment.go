@@ -94,6 +94,14 @@ type riskAssessmentSummary struct {
 	WorstStatus       string         `json:"worst_status"`
 	UnknownCount      int            `json:"unknown_count"`
 	TotalCells        int            `json:"total_cells"`
+	// NoRequirements is true when the lane's product has zero
+	// product_requirements rows — "certificates not required" (feature/
+	// product-catalog, Stage 3), a real outcome distinct from both a clean
+	// pass and an evidence gap. It's also true when ProductID is nil (no
+	// product picked at all, so trivially zero requirements) — callers
+	// should check ProductID first and only read this flag once a product
+	// is actually selected, the same way the frontend already has to.
+	NoRequirements bool `json:"no_requirements"`
 }
 
 type riskAssessmentResponse struct {
@@ -295,6 +303,7 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 			WorstStatus:       string(result.Summary.WorstStatus),
 			UnknownCount:      result.Summary.UnknownCount,
 			TotalCells:        result.Summary.TotalCells,
+			NoRequirements:    result.Summary.NoRequirements,
 		},
 	})
 }
