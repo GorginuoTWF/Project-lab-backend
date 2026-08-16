@@ -27,6 +27,17 @@ type CertRecord struct {
 	ExpiresAt           *time.Time
 	EvidenceSource      string
 	RecordedAt          time.Time
+
+	// HasDocument and VerifiedAt gate whether a held record can ever reach
+	// valid/expiring_soon/expired — see assessCell/assessLegCell. Both are
+	// required, not just one: a document with no auditor sign-off is still
+	// just an unverified claim, and the reverse (verified, no document)
+	// shouldn't exist — the API layer already refuses to produce it
+	// (verifyCompanyCertification requires a document first) — but the
+	// engine checks both explicitly rather than trusting that invariant
+	// blindly from outside the package.
+	HasDocument bool
+	VerifiedAt  *time.Time
 }
 
 // Stop is one lane_stops row. ExpectedArrival is nil when it hasn't been
@@ -284,6 +295,10 @@ func assessCell(stop Stop, req Requirement, latest map[[2]int]CertRecord, assess
 		cell.Status = StatusNotHeld
 		cell.Reason = "confirmed: company does not hold this certification"
 		cell.EvidenceSource = record.EvidenceSource
+	case !record.HasDocument || record.VerifiedAt == nil:
+		cell.Status = StatusUnknown
+		cell.Reason = "certification is claimed but has not been verified with evidence on file"
+		cell.EvidenceSource = record.EvidenceSource
 	case record.ExpiresAt == nil:
 		cell.Status = StatusUnknown
 		cell.Reason = "certification is on file but has no recorded expiry date"
@@ -335,6 +350,10 @@ func assessLegCell(leg Leg, req Requirement, latest map[[2]int]CertRecord, asses
 	case !record.Held:
 		cell.Status = StatusNotHeld
 		cell.Reason = "confirmed: carrier does not hold this certification"
+		cell.EvidenceSource = record.EvidenceSource
+	case !record.HasDocument || record.VerifiedAt == nil:
+		cell.Status = StatusUnknown
+		cell.Reason = "certification is claimed but has not been verified with evidence on file"
 		cell.EvidenceSource = record.EvidenceSource
 	case record.ExpiresAt == nil:
 		cell.Status = StatusUnknown

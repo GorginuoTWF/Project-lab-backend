@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,16 @@ type CompanyCertification struct {
 	DocumentUploadedBy *int    `json:"document_uploaded_by"`
 	DocumentUploadedAt *string `json:"document_uploaded_at"`
 	HasDocument        bool    `json:"has_document"`
+
+	// VerifiedBy/VerifiedAt are stamped only by verifyCompanyCertification
+	// (POST .../verify), never accepted from createCompanyCertification or
+	// updateCompanyCertification's request body — their INSERT/UPDATE
+	// statements simply never reference these two fields, the same way
+	// RecordedBy is taken from the session rather than the body. Until
+	// verified, compliance/engine.go treats a held record as unknown
+	// regardless of dates — see CertRecord.VerifiedAt.
+	VerifiedBy *int    `json:"verified_by"`
+	VerifiedAt *string `json:"verified_at"`
 }
 
 const dateLayout = "2006-01-02"
@@ -45,7 +56,7 @@ func listCompanyCertifications(w http.ResponseWriter, r *http.Request) {
 	query := `SELECT id, company_id, certification_type_id, status, issued_at, expires_at,
 	                  reference_number, evidence_source, recorded_by, recorded_at,
 	                  document_path, document_mime_type, document_size_bytes, document_sha256,
-	                  document_uploaded_by, document_uploaded_at
+	                  document_uploaded_by, document_uploaded_at, verified_by, verified_at
 	           FROM company_certifications`
 	var args []any
 	if companyIDStr := r.URL.Query().Get("company_id"); companyIDStr != "" {
@@ -119,7 +130,7 @@ func getCompanyCertification(w http.ResponseWriter, r *http.Request) {
 	row := db.QueryRow(`SELECT id, company_id, certification_type_id, status, issued_at, expires_at,
 	                            reference_number, evidence_source, recorded_by, recorded_at,
 	                            document_path, document_mime_type, document_size_bytes, document_sha256,
-	                            document_uploaded_by, document_uploaded_at
+	                            document_uploaded_by, document_uploaded_at, verified_by, verified_at
 	                     FROM company_certifications WHERE id=$1`, id)
 	cc, err := scanCompanyCertification(row)
 	if err != nil {
@@ -189,6 +200,62 @@ func deleteCompanyCertification(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// verifyCompanyCertification is the ONLY code path that ever sets
+// verified_by/verified_at — always stamped from the session (the calling
+// auditor_qa/admin, via requireRole) and the current time, never trusted
+// from a request body, mirroring how recorded_by is set on creation.
+//
+// A document must already be attached before a record can be verified: an
+// auditor confirming a record with nothing to check it against would just
+// be a second unverified rubber stamp, not real evidence. This is a
+// deliberate addition beyond the three-point baseline that was approved —
+// it exists so the two hardening pieces (document required; verification
+// required) actually reinforce each other instead of being two independent
+// checkboxes an auditor could tick without ever looking at anything.
+func verifyCompanyCertification(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	idStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/company-certifications/"), "/verify")
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid company certification ID", http.StatusBadRequest)
+		return
+	}
+
+	userID, _ := r.Context().Value(userIDContextKey).(int)
+
+	var hasDocument bool
+	err = db.QueryRow("SELECT document_path IS NOT NULL FROM company_certifications WHERE id=$1", id).Scan(&hasDocument)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			http.Error(w, "Company certification not found", http.StatusNotFound)
+			return
+		}
+		serverError(w, "verifyCompanyCertification lookup", err)
+		return
+	}
+	if !hasDocument {
+		http.Error(w, "Cannot verify a record with no evidence document attached", http.StatusBadRequest)
+		return
+	}
+
+	row := db.QueryRow(`
+		UPDATE company_certifications
+		SET verified_by=$1, verified_at=now()
+		WHERE id=$2
+		RETURNING id, company_id, certification_type_id, status, issued_at, expires_at,
+		          reference_number, evidence_source, recorded_by, recorded_at,
+		          document_path, document_mime_type, document_size_bytes, document_sha256,
+		          document_uploaded_by, document_uploaded_at, verified_by, verified_at`,
+		userID, id,
+	)
+	cc, err := scanCompanyCertification(row)
+	if err != nil {
+		serverError(w, "verifyCompanyCertification scan", err)
+		return
+	}
+	json.NewEncoder(w).Encode(cc)
+}
+
 func validateCompanyCertification(cc *CompanyCertification) string {
 	if cc.CompanyID == 0 {
 		return "company_id is required"
@@ -240,6 +307,8 @@ func scanCompanyCertification(row rowScanner) (CompanyCertification, error) {
 	var documentSizeBytes sql.NullInt64
 	var documentUploadedBy sql.NullInt64
 	var documentUploadedAt sql.NullTime
+	var verifiedBy sql.NullInt64
+	var verifiedAt sql.NullTime
 
 	err := row.Scan(
 		&cc.ID, &cc.CompanyID, &cc.CertificationTypeID, &cc.Status,
@@ -247,6 +316,7 @@ func scanCompanyCertification(row rowScanner) (CompanyCertification, error) {
 		&recordedBy, &recordedAt,
 		&documentPath, &documentMimeType, &documentSizeBytes, &documentSHA256,
 		&documentUploadedBy, &documentUploadedAt,
+		&verifiedBy, &verifiedAt,
 	)
 	if err != nil {
 		return CompanyCertification{}, err
@@ -285,6 +355,14 @@ func scanCompanyCertification(row rowScanner) (CompanyCertification, error) {
 			s := documentUploadedAt.Time.Format(time.RFC3339)
 			cc.DocumentUploadedAt = &s
 		}
+	}
+	if verifiedBy.Valid {
+		id := int(verifiedBy.Int64)
+		cc.VerifiedBy = &id
+	}
+	if verifiedAt.Valid {
+		s := verifiedAt.Time.Format(time.RFC3339)
+		cc.VerifiedAt = &s
 	}
 	return cc, nil
 }

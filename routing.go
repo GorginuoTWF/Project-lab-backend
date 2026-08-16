@@ -81,8 +81,12 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 
 // dispatchCompanyCertificationSubroute handles everything under
 // "/api/company-certifications/" that isn't the bare "/{id}" resource:
-// currently just "/{id}/document", mirroring dispatchLaneSubroute's
-// shape-then-method dispatch.
+// "/{id}/document" and "/{id}/verify", mirroring dispatchLaneSubroute's
+// shape-then-method dispatch. Write actions (PUT/DELETE on the bare
+// resource, POST .../verify) are role-gated to auditor_qa/admin — see
+// requireRole and the Task 4 hardening comment on the top-level
+// "/api/company-certifications" route in main.go. Reading and document
+// upload/download stay open to any authenticated user, unchanged.
 func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request) {
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/company-certifications/")
 	trimmed = strings.TrimSuffix(trimmed, "/")
@@ -93,19 +97,25 @@ func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request
 		// /api/company-certifications/{id}
 		dispatchByMethod(map[string]http.HandlerFunc{
 			http.MethodGet:    getCompanyCertification,
-			http.MethodPut:    updateCompanyCertification,
-			http.MethodDelete: deleteCompanyCertification,
+			http.MethodPut:    requireRole("auditor_qa", "admin")(updateCompanyCertification),
+			http.MethodDelete: requireRole("auditor_qa", "admin")(deleteCompanyCertification),
 		})(w, r)
 	case 2:
-		if parts[1] != "document" {
+		switch parts[1] {
+		case "document":
+			// /api/company-certifications/{id}/document
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodGet:  serveCertificationDocument,
+				http.MethodPost: uploadCertificationDocument,
+			})(w, r)
+		case "verify":
+			// /api/company-certifications/{id}/verify
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodPost: requireRole("auditor_qa", "admin")(verifyCompanyCertification),
+			})(w, r)
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		// /api/company-certifications/{id}/document
-		dispatchByMethod(map[string]http.HandlerFunc{
-			http.MethodGet:  serveCertificationDocument,
-			http.MethodPost: uploadCertificationDocument,
-		})(w, r)
 	default:
 		http.NotFound(w, r)
 	}

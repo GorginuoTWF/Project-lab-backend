@@ -121,7 +121,7 @@ plannedDeparture, expiringSoonWindow)` takes plain data in and returns a full
 | `expiring_soon` | Still valid *on* the arrival date, but lapses within the configurable window afterward (default 30 days). |
 | `expired` | The certificate's `expires_at` is before the stop's arrival date — already lapsed by the time the shipment gets there. |
 | `not_held` | A record exists with `status = 'not_held'` — confirmed absence. |
-| `unknown` | No record at all, **or** a `held` record with no `expires_at`. |
+| `unknown` | No record at all, a `held` record with no `expires_at`, **or** a `held` record that hasn't cleared the document+verification gate below. |
 
 ### Assessed against the arrival date, not today
 
@@ -145,6 +145,34 @@ requirement that "expires before arrival" must not read as `valid`. This was res
   `expiring_soon` (covers this stop, but with a thin margin — worth a heads-up).
 - expires **exactly on** the arrival date → counts as still covering it (inclusive boundary:
   `expires_at` is the certificate's last valid day) → `expiring_soon`, not `expired`.
+
+### A `held` record needs a document AND a verification, not just a claim (Task 4 hardening)
+
+Before `feature/ui-fixes-and-route-estimate`'s Task 4, a `held` record with a plausible
+`expires_at` read as `valid`/`expiring_soon`/`expired` purely on its own say-so — any
+authenticated user could create a record for any company, with no attached evidence and no
+review by anyone, and have it count as a real compliance pass. That gap is now closed on two
+independent layers:
+
+1. **Who can write.** Creating, updating, deleting, or verifying a `company_certifications`
+   row now requires the `auditor_qa` or `admin` role (see `main.go`'s `requireRole` and
+   `users.role`, migration `0020`) — not merely being logged in. Reading stays open to any
+   authenticated user, unchanged. A plain `user` account (the default for every newly
+   registered user) gets `403 Forbidden` on all of these; a fresh registration is the easiest
+   way to see this live.
+2. **What counts as evidence.** `compliance/engine.go`'s `CertRecord` now carries
+   `HasDocument` and `VerifiedAt`. A `held` record only proceeds to the date-based
+   `valid`/`expiring_soon`/`expired` logic once **both** are set — missing either one collapses
+   the cell to `unknown`, exactly like having no record at all. `VerifiedAt` (and
+   `verified_by`, migration `0020`) are stamped only by `POST /api/company-certifications/
+   {id}/verify` (role-gated the same way, and itself refuses to run unless a document is
+   already attached) — never accepted from `createCompanyCertification`/
+   `updateCompanyCertification`'s request body, the same "server stamps it from the session"
+   pattern `recorded_by` already used.
+
+Net effect: an `auditor_qa`/`admin` can still record an unverified claim (useful — the record
+exists and is visible while evidence is being gathered), but it reads as `unknown`, not
+`valid`, until a document is attached and someone with that role explicitly signs off on it.
 
 ### A sixth outcome: certificates not required
 

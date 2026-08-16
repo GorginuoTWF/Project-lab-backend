@@ -42,6 +42,12 @@ type riskAssessmentCell struct {
 	HasDocument            bool    `json:"has_document"`
 	DocumentSHA256         *string `json:"document_sha256"`
 	DocumentSizeBytes      *int64  `json:"document_size_bytes"`
+	// Verified/VerifiedAt (Task 4 hardening) tell the panel WHY a
+	// held-with-a-document record can still be "unknown": it hasn't been
+	// signed off by an auditor_qa/admin yet — see compliance/engine.go's
+	// document+verification gate.
+	Verified   bool    `json:"verified"`
+	VerifiedAt *string `json:"verified_at"`
 }
 
 // riskAssessmentLeg is the wire shape for one lane_legs row on its own —
@@ -84,6 +90,12 @@ type riskAssessmentLegCell struct {
 	HasDocument            bool    `json:"has_document"`
 	DocumentSHA256         *string `json:"document_sha256"`
 	DocumentSizeBytes      *int64  `json:"document_size_bytes"`
+	// Verified/VerifiedAt (Task 4 hardening) tell the panel WHY a
+	// held-with-a-document record can still be "unknown": it hasn't been
+	// signed off by an auditor_qa/admin yet — see compliance/engine.go's
+	// document+verification gate.
+	Verified   bool    `json:"verified"`
+	VerifiedAt *string `json:"verified_at"`
 }
 
 type riskAssessmentSummary struct {
@@ -230,6 +242,8 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 			cell.HasDocument = detail.HasDocument
 			cell.DocumentSHA256 = detail.DocumentSHA256
 			cell.DocumentSizeBytes = detail.DocumentSizeBytes
+			cell.Verified = detail.Verified
+			cell.VerifiedAt = detail.VerifiedAt
 		}
 
 		cells = append(cells, cell)
@@ -277,6 +291,8 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 				cell.HasDocument = detail.HasDocument
 				cell.DocumentSHA256 = detail.DocumentSHA256
 				cell.DocumentSizeBytes = detail.DocumentSizeBytes
+				cell.Verified = detail.Verified
+				cell.VerifiedAt = detail.VerifiedAt
 			}
 		}
 
@@ -455,6 +471,8 @@ type certAssessmentDetail struct {
 	HasDocument       bool
 	DocumentSHA256    *string
 	DocumentSizeBytes *int64
+	Verified          bool
+	VerifiedAt        *string
 }
 
 // loadCertRecordsForAssessment returns both the compliance.CertRecord
@@ -477,7 +495,8 @@ func loadCertRecordsForAssessment(companyIDs []int) ([]compliance.CertRecord, ma
 	}
 
 	query := `SELECT id, company_id, certification_type_id, status, issued_at, expires_at, reference_number,
-	                  evidence_source, recorded_at, document_path, document_sha256, document_size_bytes
+	                  evidence_source, recorded_at, document_path, document_sha256, document_size_bytes,
+	                  verified_at
 	          FROM company_certifications
 	          WHERE company_id IN (` + strings.Join(placeholders, ",") + `)`
 
@@ -496,9 +515,11 @@ func loadCertRecordsForAssessment(companyIDs []int) ([]compliance.CertRecord, ma
 		var issuedAt, expiresAt sql.NullTime
 		var documentPath, documentSHA256 sql.NullString
 		var documentSizeBytes sql.NullInt64
+		var verifiedAt sql.NullTime
 		if err := rows.Scan(
 			&id, &rec.CompanyID, &rec.CertificationTypeID, &status, &issuedAt, &expiresAt, &referenceNumber,
 			&rec.EvidenceSource, &rec.RecordedAt, &documentPath, &documentSHA256, &documentSizeBytes,
+			&verifiedAt,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -517,12 +538,20 @@ func loadCertRecordsForAssessment(companyIDs []int) ([]compliance.CertRecord, ma
 		}
 		if documentPath.Valid {
 			detail.HasDocument = true
+			rec.HasDocument = true
 			if documentSHA256.Valid {
 				detail.DocumentSHA256 = &documentSHA256.String
 			}
 			if documentSizeBytes.Valid {
 				detail.DocumentSizeBytes = &documentSizeBytes.Int64
 			}
+		}
+		if verifiedAt.Valid {
+			t := verifiedAt.Time
+			rec.VerifiedAt = &t
+			detail.Verified = true
+			s := t.Format(time.RFC3339)
+			detail.VerifiedAt = &s
 		}
 
 		records = append(records, rec)
