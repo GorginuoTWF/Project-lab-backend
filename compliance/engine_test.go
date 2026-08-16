@@ -31,17 +31,17 @@ func TestAssessLane_AllFiveStatuses(t *testing.T) {
 	}{
 		{
 			name:     "valid: expires comfortably after arrival + window",
-			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")},
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")},
 			expected: StatusValid,
 		},
 		{
 			name:     "expiring_soon: valid on arrival, expires within window after",
-			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-20")},
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-20"), HasDocument: true, VerifiedAt: dp("2026-01-01")},
 			expected: StatusExpiringSoon,
 		},
 		{
 			name:     "expired: expires before arrival",
-			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")},
+			record:   &CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")},
 			expected: StatusExpired,
 		},
 		{
@@ -84,7 +84,7 @@ func TestAssessLane_ValidTodayButExpiresBeforeArrival_IsNotValid(t *testing.T) {
 	// the arrival date instead of today.
 	today := d("2026-06-01")
 	arrival := dp("2026-06-20")
-	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-10")}}
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-10"), HasDocument: true, VerifiedAt: dp("2026-01-01")}}
 	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: arrival}}
 	reqs := []Requirement{{CertificationTypeID: gdp}}
 
@@ -124,7 +124,10 @@ func TestAssessLane_ExplicitNotHeldRecord_IsNotHeldNotUnknown(t *testing.T) {
 func TestAssessLane_HeldRecordWithoutExpiry_IsUnknownNotValid(t *testing.T) {
 	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
 	reqs := []Requirement{{CertificationTypeID: gdp}}
-	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: nil}}
+	// HasDocument/VerifiedAt are set here specifically so this test isolates
+	// the "no expiry" cause — without them, the record would already read
+	// as unknown for the unrelated reason covered by the tests below.
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: nil, HasDocument: true, VerifiedAt: dp("2026-01-01")}}
 
 	result := AssessLane(stops, reqs, records, d("2026-06-01"), 30*24*time.Hour)
 
@@ -133,12 +136,57 @@ func TestAssessLane_HeldRecordWithoutExpiry_IsUnknownNotValid(t *testing.T) {
 	}
 }
 
+// TestAssessLane_HeldRecordRequiresDocumentAndVerification covers the
+// hardening added for feature/ui-fixes-and-route-estimate, Task 4: a
+// self-declared "held" record must never read as valid/expiring_soon/
+// expired on its own — it needs BOTH an attached document AND an
+// auditor's verified_at stamp before the date-based logic even runs.
+// Missing either one collapses the cell to unknown, same as having no
+// record at all — the whole point being that an unevidenced or
+// unverified claim carries no more weight than silence.
+func TestAssessLane_HeldRecordRequiresDocumentAndVerification(t *testing.T) {
+	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: dp("2026-06-15")}}
+	reqs := []Requirement{{CertificationTypeID: gdp}}
+	farFutureExpiry := dp("2026-12-01") // would read as StatusValid if the gate below were absent
+
+	cases := []struct {
+		name   string
+		record CertRecord
+	}{
+		{
+			name:   "no document attached at all",
+			record: CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: farFutureExpiry, HasDocument: false, VerifiedAt: nil},
+		},
+		{
+			name:   "document attached but never verified by an auditor",
+			record: CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: farFutureExpiry, HasDocument: true, VerifiedAt: nil},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := AssessLane(stops, reqs, []CertRecord{tc.record}, d("2026-06-01"), 30*24*time.Hour)
+			if got := result.Cells[0].Status; got != StatusUnknown {
+				t.Errorf("status = %q, want %q", got, StatusUnknown)
+			}
+		})
+	}
+
+	t.Run("document attached and verified reads normally", func(t *testing.T) {
+		record := CertRecord{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: farFutureExpiry, HasDocument: true, VerifiedAt: dp("2026-01-01")}
+		result := AssessLane(stops, reqs, []CertRecord{record}, d("2026-06-01"), 30*24*time.Hour)
+		if got := result.Cells[0].Status; got != StatusValid {
+			t.Errorf("status = %q, want %q once both document and verification are present", got, StatusValid)
+		}
+	})
+}
+
 func TestAssessLane_ExpiresExactlyOnArrivalDay(t *testing.T) {
 	// Documented boundary choice: expires_at is the last valid day, so
 	// expiring exactly on the arrival date still covers that stop —
 	// falls into expiring_soon, not expired.
 	arrival := dp("2026-06-15")
-	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-15")}}
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-15"), HasDocument: true, VerifiedAt: dp("2026-01-01")}}
 	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: arrival}}
 	reqs := []Requirement{{CertificationTypeID: gdp}}
 
@@ -172,7 +220,7 @@ func TestAssessLane_NoStopsAndNoRequirements_DoesNotPanic(t *testing.T) {
 func TestAssessLane_MissingArrivalDate_FallsBackToDepartureAndMarksApproximate(t *testing.T) {
 	stops := []Stop{{Sequence: 1, CompanyID: 1, ExpectedArrival: nil}}
 	reqs := []Requirement{{CertificationTypeID: gdp}}
-	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")}}
+	records := []CertRecord{{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")}}
 	departure := d("2026-06-01")
 
 	result := AssessLane(stops, reqs, records, departure, 30*24*time.Hour)
@@ -219,9 +267,9 @@ func TestAssessLaneWithLegs_LegScopedRequirement_GivesSameFiveStatusesAsStop(t *
 		record   *CertRecord
 		expected Status
 	}{
-		{"valid", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")}, StatusValid},
-		{"expiring_soon", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-20")}, StatusExpiringSoon},
-		{"expired", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")}, StatusExpired},
+		{"valid", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")}, StatusValid},
+		{"expiring_soon", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-20"), HasDocument: true, VerifiedAt: dp("2026-01-01")}, StatusExpiringSoon},
+		{"expired", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")}, StatusExpired},
 		{"not_held", &CertRecord{CompanyID: 9, CertificationTypeID: gdp, Held: false}, StatusNotHeld},
 		{"unknown: no record", nil, StatusUnknown},
 	}
@@ -256,7 +304,7 @@ func TestAssessLaneWithLegs_LegCellsCountTowardSummary(t *testing.T) {
 	// to become the worst entry.
 	legs := []Leg{{Sequence: 1, CarrierCompanyID: companyID(9), TransportMode: "Air Hub", ExpectedArrival: dp("2026-06-15")}}
 	reqs := []Requirement{{CertificationTypeID: gdp, AppliesTo: ScopeLeg}}
-	records := []CertRecord{{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")}} // expired
+	records := []CertRecord{{CompanyID: 9, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")}} // expired
 
 	result := AssessLaneWithLegs(nil, legs, reqs, records, d("2026-06-01"), 30*24*time.Hour)
 
@@ -385,8 +433,8 @@ func TestAssessLane_WorstStopIdentifiesTheMostSevereStop(t *testing.T) {
 	}
 	reqs := []Requirement{{CertificationTypeID: gdp}}
 	records := []CertRecord{
-		{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01")}, // valid
-		{CompanyID: 2, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01")}, // expired
+		{CompanyID: 1, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-12-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")}, // valid
+		{CompanyID: 2, CertificationTypeID: gdp, Held: true, ExpiresAt: dp("2026-06-01"), HasDocument: true, VerifiedAt: dp("2026-01-01")}, // expired
 	}
 
 	result := AssessLane(stops, reqs, records, d("2026-06-01"), 30*24*time.Hour)

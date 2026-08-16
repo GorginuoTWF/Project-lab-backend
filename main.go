@@ -460,6 +460,11 @@ type User struct {
 	Name     string  `json:"name"`
 	Email    *string `json:"email"`
 	Password string  `json:"password,omitempty"`
+	// Role is DB-controlled (defaults to 'user') and never settable through
+	// any request body — updateUser's UPDATE statement never references
+	// this field, and insertUser ignores whatever a client decodes it to.
+	// It's here purely so login/me/register responses can report it.
+	Role string `json:"role,omitempty"`
 }
 
 var db *sql.DB
@@ -536,9 +541,9 @@ func insertUser(name, email, password string) (User, int, string) {
 	u.Name = name
 	u.Email = &email
 	err = db.QueryRow(
-		"INSERT INTO users(name, email, password) VALUES($1, $2, $3) RETURNING id",
+		"INSERT INTO users(name, email, password) VALUES($1, $2, $3) RETURNING id, role",
 		name, email, hashedPassword,
-	).Scan(&u.ID)
+	).Scan(&u.ID, &u.Role)
 	if err != nil {
 		if strings.Contains(err.Error(), "unique constraint") {
 			return User{}, http.StatusConflict, "Email already exists"
@@ -571,6 +576,7 @@ func checkPasswordHash(password, hash string) bool {
 type contextKey string
 
 const userIDContextKey contextKey = "userID"
+const userRoleContextKey contextKey = "userRole"
 
 // jwtSecret is read once at startup (see requireJWTSecret in main) and kept
 // here so createToken/parseToken don't re-read the environment on every
@@ -593,6 +599,7 @@ func createToken(user User) (string, error) {
 	claims := jwt.MapClaims{
 		"user_id": user.ID,
 		"email":   user.Email,
+		"role":    user.Role,
 		"exp":     time.Now().Add(tokenLifetime).Unix(),
 		"iat":     time.Now().Unix(),
 	}
@@ -600,9 +607,14 @@ func createToken(user User) (string, error) {
 	return token.SignedString(jwtSecret)
 }
 
-// parseToken validates signature and expiry and returns the user id encoded
-// in the token's claims.
-func parseToken(tokenString string) (int, error) {
+// parseToken validates signature and expiry and returns the user id and
+// role encoded in the token's claims. Role is embedded at login rather
+// than looked up fresh on every request — cheaper, and consistent with
+// user_id/email already working the same way — at the cost of a role
+// change only taking effect on the caller's next login (tokenLifetime is
+// 24h, an acceptable tradeoff for a demo-scale app with no session
+// revocation mechanism at all).
+func parseToken(tokenString string) (int, string, error) {
 	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
@@ -610,22 +622,27 @@ func parseToken(tokenString string) (int, error) {
 		return jwtSecret, nil
 	})
 	if err != nil || !token.Valid {
-		return 0, fmt.Errorf("invalid token")
+		return 0, "", fmt.Errorf("invalid token")
 	}
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
-		return 0, fmt.Errorf("invalid token claims")
+		return 0, "", fmt.Errorf("invalid token claims")
 	}
 	idFloat, ok := claims["user_id"].(float64)
 	if !ok {
-		return 0, fmt.Errorf("invalid token subject")
+		return 0, "", fmt.Errorf("invalid token subject")
 	}
-	return int(idFloat), nil
+	// role is absent from tokens issued before this claim existed — treated
+	// as the zero value "", which requireRole never matches against any
+	// allowed role, so such a token simply can't pass a role check (the
+	// safe direction to fail in) until the holder logs in again.
+	role, _ := claims["role"].(string)
+	return int(idFloat), role, nil
 }
 
 // requireAuth validates the Authorization: Bearer <token> header and puts
-// the authenticated user's id on the request context for downstream
-// handlers. Responds 401 and stops the chain on any failure.
+// the authenticated user's id and role on the request context for
+// downstream handlers. Responds 401 and stops the chain on any failure.
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -635,13 +652,34 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Authentication token is required", http.StatusUnauthorized)
 			return
 		}
-		userID, err := parseToken(parts[1])
+		userID, role, err := parseToken(parts[1])
 		if err != nil {
 			http.Error(w, "Invalid or expired token", http.StatusUnauthorized)
 			return
 		}
 		ctx := context.WithValue(r.Context(), userIDContextKey, userID)
+		ctx = context.WithValue(ctx, userRoleContextKey, role)
 		next(w, r.WithContext(ctx))
+	}
+}
+
+// requireRole gates a handler to callers whose token role is one of
+// allowed. Must run inside requireAuth (so userRoleContextKey is already
+// populated) — see the company-certifications routes in main.go/routing.go
+// for how the two compose.
+func requireRole(allowed ...string) func(http.HandlerFunc) http.HandlerFunc {
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			role, _ := r.Context().Value(userRoleContextKey).(string)
+			for _, a := range allowed {
+				if role == a {
+					next(w, r)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			http.Error(w, "This action requires an auditor_qa or admin role", http.StatusForbidden)
+		}
 	}
 }
 
@@ -698,9 +736,9 @@ func loginUser(w http.ResponseWriter, r *http.Request) {
 	var user User
 	var hashedPassword string
 	err := db.QueryRow(
-		"SELECT id, name, email, password FROM users WHERE email=$1",
+		"SELECT id, name, email, password, role FROM users WHERE email=$1",
 		credentials.Email,
-	).Scan(&user.ID, &user.Name, &user.Email, &hashedPassword)
+	).Scan(&user.ID, &user.Name, &user.Email, &hashedPassword, &user.Role)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			http.Error(w, "Invalid email or password", http.StatusUnauthorized)
@@ -741,7 +779,7 @@ func meHandler(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(userIDContextKey).(int)
 
 	var user User
-	err := db.QueryRow("SELECT id, name, email FROM users WHERE id=$1", userID).Scan(&user.ID, &user.Name, &user.Email)
+	err := db.QueryRow("SELECT id, name, email, role FROM users WHERE id=$1", userID).Scan(&user.ID, &user.Name, &user.Email, &user.Role)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			http.Error(w, "User no longer exists", http.StatusUnauthorized)
@@ -993,9 +1031,16 @@ func main() {
 		http.MethodDelete: deleteProduct,
 	})))
 
+	// company_certifications is the one exception to "any authenticated
+	// user can maintain the shared catalog" above: creating, editing,
+	// deleting, or verifying a certification record now requires the
+	// auditor_qa or admin role (feature/ui-fixes-and-route-estimate, Task
+	// 4 hardening) — see requireRole and compliance/engine.go's new
+	// document+verification gate. Reading stays open to any authenticated
+	// user, same as the rest of the catalog.
 	mux.HandleFunc("/api/company-certifications", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:  listCompanyCertifications,
-		http.MethodPost: createCompanyCertification,
+		http.MethodPost: requireRole("auditor_qa", "admin")(createCompanyCertification),
 	})))
 	// Trailing-slash route dispatches on path shape first: "/{id}" (plain
 	// CRUD) vs "/{id}/document" (file download) need telling apart before
