@@ -97,6 +97,94 @@ func serveCertificationDocument(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, fullPath)
 }
 
+// documentIntegrityResult is the wire shape for
+// GET /api/company-certifications/{id}/document/integrity.
+type documentIntegrityResult struct {
+	// "verified" (bytes on disk hash to the recorded document_sha256),
+	// "mismatch" (a document exists but its hash doesn't match — either
+	// the DB record or the file has changed since upload), or "missing"
+	// (no document_path recorded at all, OR one is recorded but the file
+	// isn't actually there on disk any more).
+	Status         string  `json:"status"`
+	ExpectedSHA256 *string `json:"expected_sha256"`
+	ActualSHA256   *string `json:"actual_sha256"`
+	SizeBytes      *int64  `json:"size_bytes"`
+	CheckedAt      string  `json:"checked_at"`
+}
+
+// checkCertificationDocumentIntegrity re-reads the file off disk and
+// recomputes its SHA-256, comparing it against what's recorded in
+// company_certifications.document_sha256 (written once, at upload time —
+// see uploadCertificationDocument — and never re-verified since). A
+// mismatch means either the file on disk was altered/corrupted after
+// upload, or the DB row was, and this is the only code path in the app
+// that would ever notice. Same path-traversal guard as serving the file
+// itself (resolveEvidencePath); same access level (any authenticated
+// user) — this is a read-only diagnostic, not a write.
+func checkCertificationDocumentIntegrity(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	idStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/company-certifications/"), "/document/integrity")
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid company certification ID", http.StatusBadRequest)
+		return
+	}
+
+	var documentPath, expectedSHA sql.NullString
+	err = db.QueryRow(
+		`SELECT document_path, document_sha256 FROM company_certifications WHERE id=$1`, id,
+	).Scan(&documentPath, &expectedSHA)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			http.Error(w, "Company certification not found", http.StatusNotFound)
+			return
+		}
+		serverError(w, "checkCertificationDocumentIntegrity query", err)
+		return
+	}
+
+	checkedAt := time.Now().Format(time.RFC3339)
+
+	var expected *string
+	if expectedSHA.Valid {
+		expected = &expectedSHA.String
+	}
+
+	if !documentPath.Valid {
+		json.NewEncoder(w).Encode(documentIntegrityResult{Status: "missing", ExpectedSHA256: expected, CheckedAt: checkedAt})
+		return
+	}
+
+	fullPath, err := resolveEvidencePath(documentPath.String)
+	if err != nil {
+		serverError(w, "checkCertificationDocumentIntegrity resolveEvidencePath", err)
+		return
+	}
+
+	content, err := os.ReadFile(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			json.NewEncoder(w).Encode(documentIntegrityResult{Status: "missing", ExpectedSHA256: expected, CheckedAt: checkedAt})
+			return
+		}
+		serverError(w, "checkCertificationDocumentIntegrity read file", err)
+		return
+	}
+
+	sum := sha256.Sum256(content)
+	actual := hex.EncodeToString(sum[:])
+	size := int64(len(content))
+
+	status := "mismatch"
+	if expected != nil && *expected == actual {
+		status = "verified"
+	}
+
+	json.NewEncoder(w).Encode(documentIntegrityResult{
+		Status: status, ExpectedSHA256: expected, ActualSHA256: &actual, SizeBytes: &size, CheckedAt: checkedAt,
+	})
+}
+
 // maxUploadSizeBytes caps a single certificate document upload — generous
 // for a scanned PDF certificate, small enough that a runaway/malicious
 // upload can't fill the disk. Enforced via http.MaxBytesReader so an

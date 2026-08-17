@@ -127,6 +127,17 @@ func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request
 		default:
 			http.NotFound(w, r)
 		}
+	case 3:
+		// /api/company-certifications/{id}/document/integrity (Этап 3) —
+		// same access level as the document itself (any authenticated
+		// user), since this is a read-only diagnostic, not a write.
+		if parts[1] == "document" && parts[2] == "integrity" {
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodGet: checkCertificationDocumentIntegrity,
+			})(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	default:
 		http.NotFound(w, r)
 	}
