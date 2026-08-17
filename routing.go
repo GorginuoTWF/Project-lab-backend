@@ -79,6 +79,15 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 			dispatchByMethod(map[string]http.HandlerFunc{
 				http.MethodDelete: deleteLaneLeg,
 			})(w, r)
+		case "risk-assessment":
+			// /api/lanes/{id}/risk-assessment/export?format=csv (Этап 5)
+			if parts[2] == "export" {
+				dispatchByMethod(map[string]http.HandlerFunc{
+					http.MethodGet: exportLaneRiskAssessmentCSV,
+				})(w, r)
+				return
+			}
+			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -134,6 +143,35 @@ func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request
 		if parts[1] == "document" && parts[2] == "integrity" {
 			dispatchByMethod(map[string]http.HandlerFunc{
 				http.MethodGet: checkCertificationDocumentIntegrity,
+			})(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// dispatchAssessmentSubroute handles "/api/assessments/{id}" (the
+// snapshot itself) and "/api/assessments/{id}/export" (Этап 5, CSV
+// export of that snapshot's frozen payload) — same shape-then-method
+// pattern as every other nested resource above.
+func dispatchAssessmentSubroute(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/assessments/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	parts := strings.Split(trimmed, "/")
+
+	switch len(parts) {
+	case 1:
+		// /api/assessments/{id}
+		dispatchByMethod(map[string]http.HandlerFunc{
+			http.MethodGet: getLaneAssessment,
+		})(w, r)
+	case 2:
+		if parts[1] == "export" {
+			// /api/assessments/{id}/export?format=csv
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodGet: exportLaneAssessmentCSV,
 			})(w, r)
 			return
 		}

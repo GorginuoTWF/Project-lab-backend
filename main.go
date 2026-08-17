@@ -1071,9 +1071,9 @@ func main() {
 	// snapshot is its own top-level resource once created — fetched by
 	// its own id, not nested under the lane it came from — but ownership
 	// is still resolved by joining through the lane (getLaneAssessment).
-	mux.HandleFunc("/api/assessments/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
-		http.MethodGet: getLaneAssessment,
-	})))
+	// "/{id}/export" (Этап 5) needs path-shape dispatch, same pattern as
+	// every other nested resource in this file.
+	mux.HandleFunc("/api/assessments/", requireAuth(dispatchAssessmentSubroute))
 
 	port := getEnv("PORT", "8080")
 	log.Println("Auth server running on http://localhost:" + port)
