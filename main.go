@@ -1060,6 +1060,13 @@ func main() {
 	})))
 	mux.HandleFunc("/api/lanes/", requireAuth(dispatchLaneSubroute))
 
+	// What's expiring across the caller's own lanes in the next N days
+	// (Этап 4, expiring.go) — owner-scoped the same way lanes are; days
+	// defaults to 30, validated 1-365.
+	mux.HandleFunc("/api/expiring", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet: getExpiringCertifications,
+	})))
+
 	// Frozen assessment snapshots (Этап 2, lane_assessments.go). A
 	// snapshot is its own top-level resource once created — fetched by
 	// its own id, not nested under the lane it came from — but ownership

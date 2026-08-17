@@ -446,3 +446,85 @@ func TestAssessLane_WorstStopIdentifiesTheMostSevereStop(t *testing.T) {
 		t.Errorf("WorstStatus = %q, want %q", result.Summary.WorstStatus, StatusExpired)
 	}
 }
+
+// ── AssessRecordStatus (Этап 4, feature/ui-fixes-and-route-estimate
+// follow-up) — the shared per-record decision assessCell/assessLegCell
+// now both delegate to, and the function a portfolio-wide "what's
+// expiring in the next N days" report calls directly against today's
+// date instead of a stop's arrival date. Exercised on its own, not just
+// indirectly through AssessLane, so a regression here can't hide behind
+// the lane-level tests above happening to cover the same branch.
+func TestAssessRecordStatus(t *testing.T) {
+	assessAgainst := d("2026-06-15")
+	window := 30 * 24 * time.Hour
+
+	cases := []struct {
+		name     string
+		record   CertRecord
+		expected Status
+	}{
+		{
+			name:     "not held: explicit confirmation of absence",
+			record:   CertRecord{Held: false},
+			expected: StatusNotHeld,
+		},
+		{
+			name:     "held, no document at all: unknown",
+			record:   CertRecord{Held: true, HasDocument: false, ExpiresAt: dp("2026-12-01")},
+			expected: StatusUnknown,
+		},
+		{
+			name:     "held, document but never verified: unknown",
+			record:   CertRecord{Held: true, HasDocument: true, VerifiedAt: nil, ExpiresAt: dp("2026-12-01")},
+			expected: StatusUnknown,
+		},
+		{
+			name:     "held, document and verified, but no expiry date on file: unknown",
+			record:   CertRecord{Held: true, HasDocument: true, VerifiedAt: dp("2026-01-01"), ExpiresAt: nil},
+			expected: StatusUnknown,
+		},
+		{
+			name:     "held, verified, expires before the assessed date: expired",
+			record:   CertRecord{Held: true, HasDocument: true, VerifiedAt: dp("2026-01-01"), ExpiresAt: dp("2026-06-01")},
+			expected: StatusExpired,
+		},
+		{
+			name:     "held, verified, valid on the assessed date but lapses within the window after: expiring_soon",
+			record:   CertRecord{Held: true, HasDocument: true, VerifiedAt: dp("2026-01-01"), ExpiresAt: dp("2026-06-20")},
+			expected: StatusExpiringSoon,
+		},
+		{
+			name:     "held, verified, expires comfortably after the window: valid",
+			record:   CertRecord{Held: true, HasDocument: true, VerifiedAt: dp("2026-01-01"), ExpiresAt: dp("2026-12-01")},
+			expected: StatusValid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, reason := AssessRecordStatus(tc.record, assessAgainst, window)
+			if status != tc.expected {
+				t.Errorf("status = %q, want %q (reason: %q)", status, tc.expected, reason)
+			}
+			if reason == "" {
+				t.Error("reason must never be empty")
+			}
+		})
+	}
+}
+
+// TestAssessRecordStatus_UsableAgainstTodayNotJustAnArrivalDate proves the
+// actual point of exporting this function: it works correctly when
+// assessAgainst is "today" (a portfolio-wide expiring-soon report) rather
+// than a lane stop's expected_arrival — nothing about it is secretly
+// tied to lane/stop concepts.
+func TestAssessRecordStatus_UsableAgainstTodayNotJustAnArrivalDate(t *testing.T) {
+	today := d("2026-08-17")
+	window := 30 * 24 * time.Hour
+	record := CertRecord{Held: true, HasDocument: true, VerifiedAt: dp("2025-01-01"), ExpiresAt: dp("2026-09-01")}
+
+	status, _ := AssessRecordStatus(record, today, window)
+	if status != StatusExpiringSoon {
+		t.Errorf("status = %q, want %q (expires 2026-09-01, 15 days after 'today' 2026-08-17, within a 30-day window)", status, StatusExpiringSoon)
+	}
+}

@@ -277,6 +277,40 @@ func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, re
 	}
 }
 
+// AssessRecordStatus is the decision assessCell/assessLegCell each make
+// once a record has actually been found: held vs not_held, the document+
+// verification gate, then the expiry-vs-assessAgainst comparison. Both
+// call this rather than duplicating the switch themselves (they only
+// differ in the "no record found at all" / "no carrier assigned" cases,
+// which are specific to their own entity type). Exported so callers
+// outside this package needing the same rules against an arbitrary date
+// — not tied to any specific lane/stop's arrival — never have to
+// re-implement them; see main.go's getExpiringCertifications (Этап 4:
+// "what's expiring across my whole portfolio in the next N days from
+// today"), which calls this directly with assessAgainst = today.
+//
+// Reason strings here are deliberately date-neutral ("the assessed
+// date") rather than repeating assessCell's former "this stop's arrival
+// date" / assessLegCell's "this leg's arrival date" — a caller assessing
+// against today, not an arrival, would find that wording misleading, and
+// no test or UI text depends on the exact stop/leg phrasing.
+func AssessRecordStatus(record CertRecord, assessAgainst time.Time, expiringSoonWindow time.Duration) (status Status, reason string) {
+	switch {
+	case !record.Held:
+		return StatusNotHeld, "confirmed: does not hold this certification"
+	case !record.HasDocument || record.VerifiedAt == nil:
+		return StatusUnknown, "certification is claimed but has not been verified with evidence on file"
+	case record.ExpiresAt == nil:
+		return StatusUnknown, "certification is on file but has no recorded expiry date"
+	case record.ExpiresAt.Before(assessAgainst):
+		return StatusExpired, "expires before the assessed date"
+	case !record.ExpiresAt.After(assessAgainst.Add(expiringSoonWindow)):
+		return StatusExpiringSoon, "still valid on the assessed date but expires within the warning window afterward"
+	default:
+		return StatusValid, "covers the assessed date with a comfortable margin"
+	}
+}
+
 func assessCell(stop Stop, req Requirement, latest map[[2]int]CertRecord, assessAgainst time.Time, approximate bool, expiringSoonWindow time.Duration) CellAssessment {
 	cell := CellAssessment{
 		StopSequence:        stop.Sequence,
@@ -287,37 +321,15 @@ func assessCell(stop Stop, req Requirement, latest map[[2]int]CertRecord, assess
 	}
 
 	record, found := latest[[2]int{stop.CompanyID, req.CertificationTypeID}]
-	switch {
-	case !found:
+	if !found {
 		cell.Status = StatusUnknown
 		cell.Reason = "no confirmation record on file for this company and certification"
-	case !record.Held:
-		cell.Status = StatusNotHeld
-		cell.Reason = "confirmed: company does not hold this certification"
-		cell.EvidenceSource = record.EvidenceSource
-	case !record.HasDocument || record.VerifiedAt == nil:
-		cell.Status = StatusUnknown
-		cell.Reason = "certification is claimed but has not been verified with evidence on file"
-		cell.EvidenceSource = record.EvidenceSource
-	case record.ExpiresAt == nil:
-		cell.Status = StatusUnknown
-		cell.Reason = "certification is on file but has no recorded expiry date"
-		cell.EvidenceSource = record.EvidenceSource
-	case record.ExpiresAt.Before(assessAgainst):
-		cell.Status = StatusExpired
-		cell.Reason = "expires before this stop's arrival date"
+		return cell
+	}
+	cell.Status, cell.Reason = AssessRecordStatus(record, assessAgainst, expiringSoonWindow)
+	cell.EvidenceSource = record.EvidenceSource
+	if cell.Status == StatusExpired || cell.Status == StatusExpiringSoon || cell.Status == StatusValid {
 		cell.ExpiresAt = record.ExpiresAt
-		cell.EvidenceSource = record.EvidenceSource
-	case !record.ExpiresAt.After(assessAgainst.Add(expiringSoonWindow)):
-		cell.Status = StatusExpiringSoon
-		cell.Reason = "still valid on arrival but expires within the warning window afterward"
-		cell.ExpiresAt = record.ExpiresAt
-		cell.EvidenceSource = record.EvidenceSource
-	default:
-		cell.Status = StatusValid
-		cell.Reason = "covers the arrival date with a comfortable margin"
-		cell.ExpiresAt = record.ExpiresAt
-		cell.EvidenceSource = record.EvidenceSource
 	}
 	return cell
 }
@@ -343,37 +355,15 @@ func assessLegCell(leg Leg, req Requirement, latest map[[2]int]CertRecord, asses
 	}
 
 	record, found := latest[[2]int{*leg.CarrierCompanyID, req.CertificationTypeID}]
-	switch {
-	case !found:
+	if !found {
 		cell.Status = StatusUnknown
 		cell.Reason = "no confirmation record on file for this carrier and certification"
-	case !record.Held:
-		cell.Status = StatusNotHeld
-		cell.Reason = "confirmed: carrier does not hold this certification"
-		cell.EvidenceSource = record.EvidenceSource
-	case !record.HasDocument || record.VerifiedAt == nil:
-		cell.Status = StatusUnknown
-		cell.Reason = "certification is claimed but has not been verified with evidence on file"
-		cell.EvidenceSource = record.EvidenceSource
-	case record.ExpiresAt == nil:
-		cell.Status = StatusUnknown
-		cell.Reason = "certification is on file but has no recorded expiry date"
-		cell.EvidenceSource = record.EvidenceSource
-	case record.ExpiresAt.Before(assessAgainst):
-		cell.Status = StatusExpired
-		cell.Reason = "expires before this leg's arrival date"
+		return cell
+	}
+	cell.Status, cell.Reason = AssessRecordStatus(record, assessAgainst, expiringSoonWindow)
+	cell.EvidenceSource = record.EvidenceSource
+	if cell.Status == StatusExpired || cell.Status == StatusExpiringSoon || cell.Status == StatusValid {
 		cell.ExpiresAt = record.ExpiresAt
-		cell.EvidenceSource = record.EvidenceSource
-	case !record.ExpiresAt.After(assessAgainst.Add(expiringSoonWindow)):
-		cell.Status = StatusExpiringSoon
-		cell.Reason = "still valid on arrival but expires within the warning window afterward"
-		cell.ExpiresAt = record.ExpiresAt
-		cell.EvidenceSource = record.EvidenceSource
-	default:
-		cell.Status = StatusValid
-		cell.Reason = "covers the arrival date with a comfortable margin"
-		cell.ExpiresAt = record.ExpiresAt
-		cell.EvidenceSource = record.EvidenceSource
 	}
 	return cell
 }
