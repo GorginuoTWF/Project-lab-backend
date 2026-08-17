@@ -56,6 +56,14 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 			dispatchByMethod(map[string]http.HandlerFunc{
 				http.MethodGet: getLaneRiskAssessment,
 			})(w, r)
+		case "assessments":
+			// /api/lanes/{id}/assessments (Этап 2) — POST freezes a
+			// snapshot, GET lists them. Owner-scoped like every other lane
+			// sub-resource, no additional role requirement.
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodGet:  listLaneAssessments,
+				http.MethodPost: createLaneAssessment,
+			})(w, r)
 		default:
 			http.NotFound(w, r)
 		}

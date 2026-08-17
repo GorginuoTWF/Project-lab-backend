@@ -1,0 +1,234 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// LaneAssessmentSummary is the list-view shape for
+// GET /api/lanes/{id}/assessments — id/created_at/overall_status/
+// requested_by only, no payload. Keeping the payload out of the list
+// keeps it light; the full frozen snapshot is only ever fetched one at a
+// time via GET /api/assessments/{id}.
+type LaneAssessmentSummary struct {
+	ID            int    `json:"id"`
+	LaneID        int    `json:"lane_id"`
+	RequestedBy   *int   `json:"requested_by"`
+	CreatedAt     string `json:"created_at"`
+	OverallStatus string `json:"overall_status"`
+}
+
+// LaneAssessmentDetail is the full-view shape for GET /api/assessments/{id}
+// — everything from the summary plus the frozen payload (the exact
+// riskAssessmentResponse JSON captured at CreatedAt).
+type LaneAssessmentDetail struct {
+	LaneAssessmentSummary
+	Payload json.RawMessage `json:"payload"`
+}
+
+// overallStatusFromSummary picks the one-line verdict recorded on the
+// lane_assessments row itself (so a caller listing snapshots doesn't have
+// to unpack every payload just to show a status chip). Mirrors the same
+// "no_requirements is its own outcome" rule the live engine uses — see
+// compliance/engine.go's Summary.NoRequirements doc comment.
+//
+// One deliberate addition beyond just copying WorstStatus: the engine's
+// own severity ranking never lets "unknown" compete to be the worst
+// status (see compliance/engine.go's severity map doc comment) — its
+// default/zero value is StatusValid, so a lane where EVERY cell is
+// unknown reports WorstStatus "valid", which would be a actively
+// misleading label to freeze onto a snapshot (it reads as "checked,
+// found fine", not "nothing has been checked at all"). This function
+// special-cases that one situation — TotalCells > 0 but all of them
+// unknown — to "unknown" instead, without touching WorstStatus itself
+// (GET .../risk-assessment's existing wire shape is unchanged).
+func overallStatusFromSummary(summary riskAssessmentSummary) string {
+	if summary.NoRequirements {
+		return "no_requirements"
+	}
+	if summary.TotalCells > 0 && summary.UnknownCount == summary.TotalCells {
+		return "unknown"
+	}
+	return summary.WorstStatus
+}
+
+// createLaneAssessment computes the lane's CURRENT compliance status via
+// computeLaneRiskAssessment — the exact same function
+// GET /api/lanes/{id}/risk-assessment calls, so there is exactly one
+// implementation of the compliance rules to keep in sync — and freezes
+// the result into a new lane_assessments row. This is the ONLY code path
+// that ever writes to lane_assessments; GET .../risk-assessment never
+// does (Этап 2, feature/ui-fixes-and-route-estimate follow-up).
+func createLaneAssessment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	userID, _ := r.Context().Value(userIDContextKey).(int)
+
+	laneID, err := laneIDFromAssessmentsPath(r.URL.Path)
+	if err != nil {
+		http.Error(w, "Invalid lane ID", http.StatusBadRequest)
+		return
+	}
+
+	windowDays := defaultExpiringSoonWindowDays
+	if raw := r.URL.Query().Get("window_days"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			http.Error(w, "window_days must be a non-negative integer", http.StatusBadRequest)
+			return
+		}
+		windowDays = parsed
+	}
+
+	assessment, err := computeLaneRiskAssessment(laneID, userID, windowDays)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			http.Error(w, "Lane not found", http.StatusNotFound)
+			return
+		}
+		serverError(w, "createLaneAssessment compute", err)
+		return
+	}
+
+	payload, err := json.Marshal(assessment)
+	if err != nil {
+		serverError(w, "createLaneAssessment marshal", err)
+		return
+	}
+
+	var result LaneAssessmentSummary
+	var requestedBy sql.NullInt64
+	var createdAt time.Time
+	err = db.QueryRow(`
+		INSERT INTO lane_assessments (lane_id, requested_by, overall_status, payload)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id, lane_id, requested_by, created_at, overall_status`,
+		laneID, userID, overallStatusFromSummary(assessment.Summary), payload,
+	).Scan(&result.ID, &result.LaneID, &requestedBy, &createdAt, &result.OverallStatus)
+	if err != nil {
+		serverError(w, "createLaneAssessment insert", err)
+		return
+	}
+	if requestedBy.Valid {
+		id := int(requestedBy.Int64)
+		result.RequestedBy = &id
+	}
+	result.CreatedAt = createdAt.Format(time.RFC3339)
+
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(result)
+}
+
+// listLaneAssessments returns every snapshot taken for a lane, newest
+// first. Owner-scoped exactly like every other lane sub-resource — a lane
+// that isn't the caller's own reads as 404, not 403 (laneOwnedByUser,
+// shared with listLaneStops/listLaneLegs).
+func listLaneAssessments(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	userID, _ := r.Context().Value(userIDContextKey).(int)
+
+	laneID, err := laneIDFromAssessmentsPath(r.URL.Path)
+	if err != nil {
+		http.Error(w, "Invalid lane ID", http.StatusBadRequest)
+		return
+	}
+
+	owned, err := laneOwnedByUser(laneID, userID)
+	if err != nil {
+		serverError(w, "listLaneAssessments ownership check", err)
+		return
+	}
+	if !owned {
+		http.Error(w, "Lane not found", http.StatusNotFound)
+		return
+	}
+
+	rows, err := db.Query(`
+		SELECT id, lane_id, requested_by, created_at, overall_status
+		FROM lane_assessments
+		WHERE lane_id=$1
+		ORDER BY created_at DESC`, laneID)
+	if err != nil {
+		serverError(w, "listLaneAssessments query", err)
+		return
+	}
+	defer rows.Close()
+
+	results := []LaneAssessmentSummary{}
+	for rows.Next() {
+		var s LaneAssessmentSummary
+		var requestedBy sql.NullInt64
+		var createdAt time.Time
+		if err := rows.Scan(&s.ID, &s.LaneID, &requestedBy, &createdAt, &s.OverallStatus); err != nil {
+			serverError(w, "listLaneAssessments scan", err)
+			return
+		}
+		if requestedBy.Valid {
+			id := int(requestedBy.Int64)
+			s.RequestedBy = &id
+		}
+		s.CreatedAt = createdAt.Format(time.RFC3339)
+		results = append(results, s)
+	}
+	json.NewEncoder(w).Encode(results)
+}
+
+// getLaneAssessment returns one frozen snapshot in full, including its
+// payload. Ownership is checked by joining through lanes — a snapshot
+// belongs to whoever owns the lane it was taken for, there is no separate
+// per-assessment owner. A snapshot on someone else's lane (or a
+// nonexistent id) reads as 404, same "don't reveal existence" rule as
+// every other owner-scoped resource here.
+func getLaneAssessment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	userID, _ := r.Context().Value(userIDContextKey).(int)
+
+	assessmentID, err := parseIDFromPath(r.URL.Path, "/api/assessments/")
+	if err != nil {
+		http.Error(w, "Invalid assessment ID", http.StatusBadRequest)
+		return
+	}
+
+	var detail LaneAssessmentDetail
+	var requestedBy sql.NullInt64
+	var createdAt time.Time
+	var payload []byte
+	err = db.QueryRow(`
+		SELECT la.id, la.lane_id, la.requested_by, la.created_at, la.overall_status, la.payload
+		FROM lane_assessments la
+		JOIN lanes l ON l.id = la.lane_id
+		WHERE la.id=$1 AND l.owner_id=$2`,
+		assessmentID, userID,
+	).Scan(&detail.ID, &detail.LaneID, &requestedBy, &createdAt, &detail.OverallStatus, &payload)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			http.Error(w, "Assessment not found", http.StatusNotFound)
+			return
+		}
+		serverError(w, "getLaneAssessment query", err)
+		return
+	}
+	if requestedBy.Valid {
+		id := int(requestedBy.Int64)
+		detail.RequestedBy = &id
+	}
+	detail.CreatedAt = createdAt.Format(time.RFC3339)
+	detail.Payload = json.RawMessage(payload)
+
+	json.NewEncoder(w).Encode(detail)
+}
+
+// laneIDFromAssessmentsPath extracts {id} from
+// "/api/lanes/{id}/assessments".
+func laneIDFromAssessmentsPath(path string) (int, error) {
+	trimmed := strings.TrimPrefix(path, "/api/lanes/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 || parts[1] != "assessments" {
+		return 0, sql.ErrNoRows
+	}
+	return strconv.Atoi(parts[0])
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -146,26 +147,47 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		windowDays = parsed
 	}
 
-	lane, err := loadLaneForAssessment(laneID, userID)
+	// This handler is read-only by design (Этап 2, feature/ui-fixes-and-
+	// route-estimate follow-up) — it must NEVER write a lane_assessments
+	// row. Freezing a snapshot is an explicit, separate action
+	// (createLaneAssessment / POST .../assessments); a GET that silently
+	// persisted state would make "how many times was this viewed" and
+	// "how many snapshots exist" the same number, which defeats the
+	// point of a snapshot being a deliberate record.
+	resp, err := computeLaneRiskAssessment(laneID, userID, windowDays)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			http.Error(w, "Lane not found", http.StatusNotFound)
 			return
 		}
-		serverError(w, "getLaneRiskAssessment load lane", err)
+		serverError(w, "getLaneRiskAssessment", err)
 		return
+	}
+
+	json.NewEncoder(w).Encode(resp)
+}
+
+// computeLaneRiskAssessment is the one place the live risk-assessment
+// computation happens — both getLaneRiskAssessment (GET, read-only) and
+// createLaneAssessment (POST, freezes the result returned here into
+// lane_assessments) call this and nothing else, so there is exactly one
+// implementation of "what does this lane's compliance status look like
+// right now" to keep in sync. Returns sql.ErrNoRows when the lane doesn't
+// exist or isn't owned by userID (same as loadLaneForAssessment).
+func computeLaneRiskAssessment(laneID, userID, windowDays int) (riskAssessmentResponse, error) {
+	lane, err := loadLaneForAssessment(laneID, userID)
+	if err != nil {
+		return riskAssessmentResponse{}, err
 	}
 
 	stops, companyNames, err := loadLaneStopsForAssessment(laneID)
 	if err != nil {
-		serverError(w, "getLaneRiskAssessment load stops", err)
-		return
+		return riskAssessmentResponse{}, fmt.Errorf("load stops: %w", err)
 	}
 
 	legs, legRows, err := loadLaneLegsForAssessment(laneID)
 	if err != nil {
-		serverError(w, "getLaneRiskAssessment load legs", err)
-		return
+		return riskAssessmentResponse{}, fmt.Errorf("load legs: %w", err)
 	}
 
 	var requirements []compliance.Requirement
@@ -173,8 +195,7 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 	if lane.ProductID != nil {
 		requirements, certTypes, err = loadRequirementsForAssessment(*lane.ProductID)
 		if err != nil {
-			serverError(w, "getLaneRiskAssessment load requirements", err)
-			return
+			return riskAssessmentResponse{}, fmt.Errorf("load requirements: %w", err)
 		}
 	}
 
@@ -192,14 +213,12 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 	}
 	records, certDetails, err := loadCertRecordsForAssessment(companyIDs)
 	if err != nil {
-		serverError(w, "getLaneRiskAssessment load records", err)
-		return
+		return riskAssessmentResponse{}, fmt.Errorf("load records: %w", err)
 	}
 
 	departure, err := time.Parse(dateLayout, lane.PlannedDepartureDate)
 	if err != nil {
-		serverError(w, "getLaneRiskAssessment parse departure", err)
-		return
+		return riskAssessmentResponse{}, fmt.Errorf("parse departure: %w", err)
 	}
 
 	result := compliance.AssessLaneWithLegs(stops, legs, requirements, records, departure, time.Duration(windowDays)*24*time.Hour)
@@ -304,7 +323,7 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 		countByStatus[string(status)] = count
 	}
 
-	json.NewEncoder(w).Encode(riskAssessmentResponse{
+	return riskAssessmentResponse{
 		LaneID:                 laneID,
 		ProductID:              lane.ProductID,
 		ExpiringSoonWindowDays: windowDays,
@@ -321,7 +340,7 @@ func getLaneRiskAssessment(w http.ResponseWriter, r *http.Request) {
 			TotalCells:        result.Summary.TotalCells,
 			NoRequirements:    result.Summary.NoRequirements,
 		},
-	})
+	}, nil
 }
 
 func loadLaneForAssessment(laneID, userID int) (Lane, error) {

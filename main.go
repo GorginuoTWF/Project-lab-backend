@@ -1060,6 +1060,14 @@ func main() {
 	})))
 	mux.HandleFunc("/api/lanes/", requireAuth(dispatchLaneSubroute))
 
+	// Frozen assessment snapshots (Этап 2, lane_assessments.go). A
+	// snapshot is its own top-level resource once created — fetched by
+	// its own id, not nested under the lane it came from — but ownership
+	// is still resolved by joining through the lane (getLaneAssessment).
+	mux.HandleFunc("/api/assessments/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
+		http.MethodGet: getLaneAssessment,
+	})))
+
 	port := getEnv("PORT", "8080")
 	log.Println("Auth server running on http://localhost:" + port)
 	log.Fatal(http.ListenAndServe(":"+port, enableCORS(mux)))
