@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,11 +23,14 @@ import (
 const minPasswordLength = 6
 
 // tokenLifetime is how long an issued JWT stays valid. There is no refresh
-// mechanism — this is a prototype, and a 24h expiry keeps a local dev
-// session alive for a full working day without needing one. Logging out
-// is purely client-side (the frontend drops the token); since the token
-// itself is stateless there is no server-side session to invalidate.
-const tokenLifetime = 24 * time.Hour
+// mechanism — this is a prototype, so a short-lived token is preferred
+// over the convenience of a long one: a leaked/logged token is only ever
+// useful for at most 8 hours, roughly one working session, rather than a
+// full day (tightened from 24h during the Этап 6 security review — see
+// docs/SECURITY_REVIEW.md). Logging out is purely client-side (the
+// frontend drops the token); since the token itself is stateless there is
+// no server-side session to invalidate either way.
+const tokenLifetime = 8 * time.Hour
 
 // ── embedded UI ──────────────────────────────────────────────────────────────
 
@@ -607,12 +611,23 @@ func createToken(user User) (string, error) {
 	return token.SignedString(jwtSecret)
 }
 
+// errTokenExpired is returned by parseToken specifically when the
+// signature checked out but the token's exp claim has passed — kept
+// distinguishable from every other parse/validation failure (bad
+// signature, malformed token, wrong algorithm) so requireAuth can tell
+// the caller which happened (Этап 6 security review). Both still answer
+// 401 — a client can't act differently on an unauthenticated request
+// either way beyond "log in again" — but a distinguishable message means
+// that's not being asserted through an accidentally-shared string, and
+// makes this behavior directly testable.
+var errTokenExpired = fmt.Errorf("token has expired")
+
 // parseToken validates signature and expiry and returns the user id and
 // role encoded in the token's claims. Role is embedded at login rather
 // than looked up fresh on every request — cheaper, and consistent with
 // user_id/email already working the same way — at the cost of a role
 // change only taking effect on the caller's next login (tokenLifetime is
-// 24h, an acceptable tradeoff for a demo-scale app with no session
+// 8h, an acceptable tradeoff for a demo-scale app with no session
 // revocation mechanism at all).
 func parseToken(tokenString string) (int, string, error) {
 	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (any, error) {
@@ -621,7 +636,13 @@ func parseToken(tokenString string) (int, string, error) {
 		}
 		return jwtSecret, nil
 	})
-	if err != nil || !token.Valid {
+	if err != nil {
+		if errors.Is(err, jwt.ErrTokenExpired) {
+			return 0, "", errTokenExpired
+		}
+		return 0, "", fmt.Errorf("invalid token: %w", err)
+	}
+	if !token.Valid {
 		return 0, "", fmt.Errorf("invalid token")
 	}
 	claims, ok := token.Claims.(jwt.MapClaims)
@@ -642,7 +663,12 @@ func parseToken(tokenString string) (int, string, error) {
 
 // requireAuth validates the Authorization: Bearer <token> header and puts
 // the authenticated user's id and role on the request context for
-// downstream handlers. Responds 401 and stops the chain on any failure.
+// downstream handlers. Responds 401 and stops the chain on any failure —
+// an expired token gets its own distinguishable message from every other
+// failure (Этап 6), even though the status code and the frontend's
+// resulting behavior (log out, redirect to /auth — see
+// auth.interceptor.ts, which only ever keys off the 401 status, never
+// this message) are identical either way.
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -654,7 +680,11 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		userID, role, err := parseToken(parts[1])
 		if err != nil {
-			http.Error(w, "Invalid or expired token", http.StatusUnauthorized)
+			if errors.Is(err, errTokenExpired) {
+				http.Error(w, "Token has expired — please log in again", http.StatusUnauthorized)
+				return
+			}
+			http.Error(w, "Invalid authentication token", http.StatusUnauthorized)
 			return
 		}
 		ctx := context.WithValue(r.Context(), userIDContextKey, userID)
@@ -701,6 +731,9 @@ func registerUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Email is required", http.StatusBadRequest)
 		return
 	}
+	if !checkAuthRateLimit(w, r, *user.Email) {
+		return
+	}
 	if len(user.Password) < minPasswordLength {
 		http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 		return
@@ -730,6 +763,9 @@ func loginUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&credentials); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if !checkAuthRateLimit(w, r, credentials.Email) {
 		return
 	}
 
