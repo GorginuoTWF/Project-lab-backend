@@ -83,10 +83,13 @@ func dispatchLaneSubroute(w http.ResponseWriter, r *http.Request) {
 // "/api/company-certifications/" that isn't the bare "/{id}" resource:
 // "/{id}/document" and "/{id}/verify", mirroring dispatchLaneSubroute's
 // shape-then-method dispatch. Write actions (PUT/DELETE on the bare
-// resource, POST .../verify) are role-gated to auditor_qa/admin — see
-// requireRole and the Task 4 hardening comment on the top-level
-// "/api/company-certifications" route in main.go. Reading and document
-// upload/download stay open to any authenticated user, unchanged.
+// resource, POST .../document, POST .../verify) are role-gated to
+// auditor_qa/admin — see requireRole and the Task 4 hardening comment on
+// the top-level "/api/company-certifications" route in main.go, extended
+// to document upload in Этап 1 (feature/ui-fixes-and-route-estimate
+// follow-up: attaching a document is itself a compliance-evidence write,
+// not meaningfully different from creating the record it attaches to).
+// Reading and document download stay open to any authenticated user.
 func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request) {
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/company-certifications/")
 	trimmed = strings.TrimSuffix(trimmed, "/")
@@ -106,7 +109,7 @@ func dispatchCompanyCertificationSubroute(w http.ResponseWriter, r *http.Request
 			// /api/company-certifications/{id}/document
 			dispatchByMethod(map[string]http.HandlerFunc{
 				http.MethodGet:  serveCertificationDocument,
-				http.MethodPost: uploadCertificationDocument,
+				http.MethodPost: requireRole("auditor_qa", "admin")(uploadCertificationDocument),
 			})(w, r)
 		case "verify":
 			// /api/company-certifications/{id}/verify

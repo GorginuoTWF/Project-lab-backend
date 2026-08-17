@@ -206,9 +206,12 @@ only a chain that hasn't been checked yet.
 `company_certifications.go`, `lanes.go`, `risk_assessment.go`)
 
 All behind `requireAuth`. `companies`, `certification_types`, `products`, and
-`company_certifications` have no owner column — per the schema, they're a shared catalog
-any authenticated user can read and maintain (the same access model the pre-existing
-`/api/users` endpoints already used). `lanes` (and, through them, `lane_stops`) are the one
+`company_certifications` have no owner column — per the schema, they're a shared catalog, not
+scoped to whoever created a given row. Reading is open to any authenticated user. Writing
+(`POST`/`PUT`/`DELETE`, plus attaching or verifying a certificate document) requires the
+`auditor_qa` or `admin` role (`users.role`, migration `0020`; `requireRole`, `main.go`) — a
+plain `user` account gets `403 Forbidden`. See "Known limitations" below for what this role
+tier does and doesn't cover. `lanes` (and, through them, `lane_stops`) are the one
 owner-scoped resource: every handler filters by the token's user id, and `lane_stops`
 operations additionally confirm the parent lane is owned before touching anything nested
 under it.
@@ -319,12 +322,13 @@ incidental:
   of prior versions — only "whatever the row currently points to". A production system handling
   genuine compliance evidence would need real version tracking; this doesn't have it.
 
-**Stated plainly, as the task asked:** this upload endpoint has no per-role or per-company
-restriction. Any authenticated user can attach a document — asserting compliance evidence — to
-any company's certification record, including companies they have no real relationship to.
-Nothing here checks "is the uploader affiliated with this company"; there is no such concept in
-the schema. This matches the pre-existing access model the rest of `company_certifications`
-already has (see "Known limitations" below), extended to file uploads without being narrowed.
+**Stated plainly, as the task asked:** as of `feature/ui-fixes-and-route-estimate`, this upload
+endpoint requires the `auditor_qa` or `admin` role — a plain `user` account gets `403
+Forbidden`, same as creating or editing the record it attaches to. It still has no
+*per-company* restriction: an `auditor_qa`/`admin` account can attach a document — asserting
+compliance evidence — to any company's certification record, including companies they have no
+real relationship to. Nothing here checks "is the uploader affiliated with this company";
+there is no such concept in the schema. See "Known limitations" below.
 
 ### Five SAMPLE certificates, one per status (`tools/gencerts`, `migrations/0012`)
 
@@ -399,15 +403,22 @@ and said no" — exactly the distinction the Stage 3 detail panel now states exp
 
 ### Known limitations, stated plainly
 
-- **The certification catalog is not access-controlled beyond authentication.** `companies`,
-  `certification_types`, `products`, and `company_certifications` — including its attached
-  documents and, as of `feature/product-catalog`, **document uploads** — have no owner column;
-  any authenticated user can read, create, edit, or attach evidence to any record, including
-  certifications for companies they have no real relationship to. This
-  matches the pre-existing access model from `feature/compliance-risk` (see "Endpoints"
-  above) and was not changed here, but it's worth stating outright: this is a shared-editing
-  prototype, not a permissioned compliance system. A real deployment would need per-company
-  or per-organization write scoping before this could hold anything but demo data.
+- **The certification catalog has role-based write access, not per-company ownership.**
+  `companies`, `certification_types`, `products`, and `company_certifications` still have no
+  owner column, so there is no concept of "this company's own record" to scope writes to —
+  but as of `feature/ui-fixes-and-route-estimate`, reading and writing are no longer the same
+  permission. Any authenticated user can still *read* the whole catalog (see "Endpoints"
+  below), but creating, editing, or deleting any of these four resources — including
+  attaching/verifying certificate evidence — now requires the `auditor_qa` or `admin` role
+  (`users.role`, migration `0020`; enforced by `requireRole`, `main.go`). A plain `user`
+  account (the default for every new registration) gets `403 Forbidden` on those writes. This
+  closes the "any logged-in user can silently edit someone else's compliance result" gap, but
+  it is still not per-company scoping: an `auditor_qa` account can edit *any* company's
+  records, not just ones it has a real relationship to — the same limitation `company_
+  certifications` already had before this change (see `docs/COMPLIANCE_RISK.md`'s own
+  Task 4 section above for the fuller reasoning). A real deployment would need per-company
+  or per-organization write scoping on top of this role tier before this could hold anything
+  but demo data.
 - **No assessment history is retained.** `GET /api/lanes/{id}/risk-assessment` is computed
   fresh on every call from the current state of `company_certifications` — there is no
   snapshot of what a lane's compliance status *was* on a past date, no audit trail of when a

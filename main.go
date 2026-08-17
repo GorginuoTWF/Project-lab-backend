@@ -999,45 +999,48 @@ func main() {
 
 	// Compliance/certification catalog — companies, certification_types,
 	// products and company_certifications have no owner column (see
-	// migrations/0002-0006), so requireAuth alone is the access rule: any
-	// authenticated user can read and maintain the shared catalog.
+	// migrations/0002-0006). Reading is open to any authenticated user;
+	// writing (create/update/delete) is restricted to auditor_qa/admin
+	// (Этап 1, feature/ui-fixes-and-route-estimate follow-up) — an
+	// ordinary user could otherwise edit another company's certification
+	// catalog entry and silently change everyone's compliance-risk result.
+	// See requireRole and users.role (migration 0020).
 	mux.HandleFunc("/api/companies", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:  listCompanies,
-		http.MethodPost: createCompany,
+		http.MethodPost: requireRole("auditor_qa", "admin")(createCompany),
 	})))
 	mux.HandleFunc("/api/companies/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:    getCompany,
-		http.MethodPut:    updateCompany,
-		http.MethodDelete: deleteCompany,
+		http.MethodPut:    requireRole("auditor_qa", "admin")(updateCompany),
+		http.MethodDelete: requireRole("auditor_qa", "admin")(deleteCompany),
 	})))
 
 	mux.HandleFunc("/api/certification-types", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:  listCertificationTypes,
-		http.MethodPost: createCertificationType,
+		http.MethodPost: requireRole("auditor_qa", "admin")(createCertificationType),
 	})))
 	mux.HandleFunc("/api/certification-types/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:    getCertificationType,
-		http.MethodPut:    updateCertificationType,
-		http.MethodDelete: deleteCertificationType,
+		http.MethodPut:    requireRole("auditor_qa", "admin")(updateCertificationType),
+		http.MethodDelete: requireRole("auditor_qa", "admin")(deleteCertificationType),
 	})))
 
 	mux.HandleFunc("/api/products", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:  listProducts,
-		http.MethodPost: createProduct,
+		http.MethodPost: requireRole("auditor_qa", "admin")(createProduct),
 	})))
 	mux.HandleFunc("/api/products/", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:    getProduct,
-		http.MethodPut:    updateProduct,
-		http.MethodDelete: deleteProduct,
+		http.MethodPut:    requireRole("auditor_qa", "admin")(updateProduct),
+		http.MethodDelete: requireRole("auditor_qa", "admin")(deleteProduct),
 	})))
 
-	// company_certifications is the one exception to "any authenticated
-	// user can maintain the shared catalog" above: creating, editing,
-	// deleting, or verifying a certification record now requires the
-	// auditor_qa or admin role (feature/ui-fixes-and-route-estimate, Task
-	// 4 hardening) — see requireRole and compliance/engine.go's new
-	// document+verification gate. Reading stays open to any authenticated
-	// user, same as the rest of the catalog.
+	// company_certifications: creating, editing, deleting, or verifying a
+	// certification record requires the auditor_qa or admin role
+	// (feature/ui-fixes-and-route-estimate, Task 4 hardening) — see
+	// requireRole and compliance/engine.go's document+verification gate.
+	// Reading stays open to any authenticated user, same as the rest of
+	// the catalog.
 	mux.HandleFunc("/api/company-certifications", requireAuth(dispatchByMethod(map[string]http.HandlerFunc{
 		http.MethodGet:  listCompanyCertifications,
 		http.MethodPost: requireRole("auditor_qa", "admin")(createCompanyCertification),
