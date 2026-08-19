@@ -31,6 +31,10 @@ Thumbs.db
 # show out of the box (see migrations/0012_seed_certification_documents.sql).
 /evidence-storage/
 
-# Per-machine "don't ask again" Claude Code approvals — .claude/settings.json
-# itself (the committed permission policy) stays tracked; see docs/DEV_SETUP.md.
-.claude/settings.local.json
+# AI coding assistant artifacts (round 4, Блок 3): never part of what this
+# project publishes — CLAUDE.md is instructions written FOR an assistant
+# working in this repo, not documentation about the project itself, and
+# .claude/ (including settings.json, previously committed as project
+# policy — see git history) is local tooling config, not app config.
+.claude/
+CLAUDE.md

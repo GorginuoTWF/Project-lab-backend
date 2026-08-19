@@ -9,10 +9,13 @@
 
 ## Run it
 
-From this directory:
+From this directory. Use `.` (the whole package), not `main.go` — the
+`main` package now spans many files (`companies.go`, `lanes.go`,
+`expiring.go`, etc.), so `go run main.go`/`go build main.go` alone fail
+with "undefined: ..." for everything defined in a sibling file:
 
 ```powershell
-go run main.go
+go run .
 ```
 
 You should see:
@@ -31,7 +34,7 @@ curl -Uri "http://localhost:8080/api/users" -Method Get
 ## Building a binary
 
 ```powershell
-go build -o bin/app.exe main.go
+go build -o bin/app.exe .
 .\bin\app.exe
 ```
 
@@ -45,7 +48,7 @@ No source edits needed — set environment variables before running, e.g. to use
 $env:PORT = "9090"
 $env:DB_HOST = "localhost"
 $env:DB_PASSWORD = "your-password"
-go run main.go
+go run .
 ```
 
 See [README.md](README.md) for the full list of variables and their defaults.
