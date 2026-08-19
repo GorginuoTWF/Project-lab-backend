@@ -175,6 +175,13 @@ func dispatchAssessmentSubroute(w http.ResponseWriter, r *http.Request) {
 			})(w, r)
 			return
 		}
+		if parts[1] == "diff" {
+			// /api/assessments/{id}/diff?against={otherId} (Blok 2, round 3)
+			dispatchByMethod(map[string]http.HandlerFunc{
+				http.MethodGet: getLaneAssessmentDiff,
+			})(w, r)
+			return
+		}
 		http.NotFound(w, r)
 	default:
 		http.NotFound(w, r)

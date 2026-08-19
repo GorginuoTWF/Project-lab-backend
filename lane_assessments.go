@@ -10,17 +10,41 @@ import (
 	"time"
 )
 
+// RulesVersion identifies the exact scoring/status rules a snapshot was
+// computed under (Blok 2, round 3) — bump this any time the compliance
+// engine's weights, thresholds, or status rules change, so two snapshots
+// taken under different versions can be told apart rather than silently
+// compared as if they meant the same thing. Stored on every new
+// lane_assessments row and never recomputed for an old one.
+const RulesVersion = "compliance-rules-2026-08-19"
+
 // LaneAssessmentSummary is the list-view shape for
 // GET /api/lanes/{id}/assessments — id/created_at/overall_status/
-// requested_by only, no payload. Keeping the payload out of the list
-// keeps it light; the full frozen snapshot is only ever fetched one at a
-// time via GET /api/assessments/{id}.
+// requested_by/rules_version/coverage only, no payload. Keeping the
+// payload out of the list keeps it light; the full frozen snapshot is
+// only ever fetched one at a time via GET /api/assessments/{id}.
 type LaneAssessmentSummary struct {
 	ID            int    `json:"id"`
 	LaneID        int    `json:"lane_id"`
 	RequestedBy   *int   `json:"requested_by"`
 	CreatedAt     string `json:"created_at"`
 	OverallStatus string `json:"overall_status"`
+	RulesVersion  string `json:"rules_version"`
+	// Coverage (Blok 2 item 2/7): fraction of cells that resolved to
+	// something other than 'unknown' at snapshot time — a real, computed
+	// number, not a fabricated "score" (see migration 0026's own comment).
+	Coverage float64 `json:"coverage"`
+}
+
+// coverageFromSummary mirrors overallStatusFromSummary's own "read from
+// the Summary that's already been computed, don't reinvent it" pattern.
+// Zero cells (no product picked, or a no_requirements product) means
+// nothing was left unchecked, so coverage is 1.0, not 0/0 -> NaN.
+func coverageFromSummary(summary riskAssessmentSummary) float64 {
+	if summary.TotalCells == 0 {
+		return 1.0
+	}
+	return float64(summary.TotalCells-summary.UnknownCount) / float64(summary.TotalCells)
 }
 
 // LaneAssessmentDetail is the full-view shape for GET /api/assessments/{id}
@@ -125,11 +149,11 @@ func createLaneAssessment(w http.ResponseWriter, r *http.Request) {
 	var requestedBy sql.NullInt64
 	var createdAt time.Time
 	err = db.QueryRow(`
-		INSERT INTO lane_assessments (lane_id, requested_by, overall_status, payload)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, lane_id, requested_by, created_at, overall_status`,
-		laneID, userID, overallStatusFromSummary(assessment.Summary), payload,
-	).Scan(&result.ID, &result.LaneID, &requestedBy, &createdAt, &result.OverallStatus)
+		INSERT INTO lane_assessments (lane_id, requested_by, overall_status, payload, rules_version, coverage)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, lane_id, requested_by, created_at, overall_status, rules_version, coverage`,
+		laneID, userID, overallStatusFromSummary(assessment.Summary), payload, RulesVersion, coverageFromSummary(assessment.Summary),
+	).Scan(&result.ID, &result.LaneID, &requestedBy, &createdAt, &result.OverallStatus, &result.RulesVersion, &result.Coverage)
 	if err != nil {
 		serverError(w, "createLaneAssessment insert", err)
 		return
@@ -169,7 +193,7 @@ func listLaneAssessments(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := db.Query(`
-		SELECT id, lane_id, requested_by, created_at, overall_status
+		SELECT id, lane_id, requested_by, created_at, overall_status, rules_version, coverage
 		FROM lane_assessments
 		WHERE lane_id=$1
 		ORDER BY created_at DESC`, laneID)
@@ -184,7 +208,7 @@ func listLaneAssessments(w http.ResponseWriter, r *http.Request) {
 		var s LaneAssessmentSummary
 		var requestedBy sql.NullInt64
 		var createdAt time.Time
-		if err := rows.Scan(&s.ID, &s.LaneID, &requestedBy, &createdAt, &s.OverallStatus); err != nil {
+		if err := rows.Scan(&s.ID, &s.LaneID, &requestedBy, &createdAt, &s.OverallStatus, &s.RulesVersion, &s.Coverage); err != nil {
 			serverError(w, "listLaneAssessments scan", err)
 			return
 		}
@@ -219,12 +243,12 @@ func getLaneAssessment(w http.ResponseWriter, r *http.Request) {
 	var createdAt time.Time
 	var payload []byte
 	err = db.QueryRow(`
-		SELECT la.id, la.lane_id, la.requested_by, la.created_at, la.overall_status, la.payload
+		SELECT la.id, la.lane_id, la.requested_by, la.created_at, la.overall_status, la.rules_version, la.coverage, la.payload
 		FROM lane_assessments la
 		JOIN lanes l ON l.id = la.lane_id
 		WHERE la.id=$1 AND l.owner_id=$2`,
 		assessmentID, userID,
-	).Scan(&detail.ID, &detail.LaneID, &requestedBy, &createdAt, &detail.OverallStatus, &payload)
+	).Scan(&detail.ID, &detail.LaneID, &requestedBy, &createdAt, &detail.OverallStatus, &detail.RulesVersion, &detail.Coverage, &payload)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			http.Error(w, "Assessment not found", http.StatusNotFound)
