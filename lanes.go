@@ -14,11 +14,16 @@ import (
 // user id, the same pattern the pre-existing /api/users endpoints don't
 // use (they have no owner concept) but /api/me does.
 
+// PlannedDepartureDate is nullable (Блок 1, round 2: the UI no longer
+// collects a departure date at all — see migrations/
+// 0023_nullable_dates_and_duration.sql). The compliance-assessment path
+// (risk_assessment.go) never reads this field; it's kept purely so
+// existing lanes/callers that still set it don't lose the value.
 type Lane struct {
-	ID                   int    `json:"id"`
-	OwnerID              int    `json:"owner_id"`
-	ProductID            *int   `json:"product_id"`
-	PlannedDepartureDate string `json:"planned_departure_date"`
+	ID                   int     `json:"id"`
+	OwnerID              int     `json:"owner_id"`
+	ProductID            *int    `json:"product_id"`
+	PlannedDepartureDate *string `json:"planned_departure_date"`
 }
 
 type LaneStop struct {
@@ -61,9 +66,14 @@ func createLane(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	if _, err := time.Parse(dateLayout, lane.PlannedDepartureDate); err != nil {
-		http.Error(w, "planned_departure_date is required and must be YYYY-MM-DD", http.StatusBadRequest)
-		return
+	// Блок 1 (round 2): planned_departure_date is optional — the UI no
+	// longer collects it. Still validated when a caller does send one, so
+	// a malformed value never silently reaches the database.
+	if lane.PlannedDepartureDate != nil {
+		if _, err := time.Parse(dateLayout, *lane.PlannedDepartureDate); err != nil {
+			http.Error(w, "planned_departure_date must be YYYY-MM-DD", http.StatusBadRequest)
+			return
+		}
 	}
 
 	lane.OwnerID = userID
@@ -115,9 +125,11 @@ func updateLane(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	if _, err := time.Parse(dateLayout, lane.PlannedDepartureDate); err != nil {
-		http.Error(w, "planned_departure_date is required and must be YYYY-MM-DD", http.StatusBadRequest)
-		return
+	if lane.PlannedDepartureDate != nil {
+		if _, err := time.Parse(dateLayout, *lane.PlannedDepartureDate); err != nil {
+			http.Error(w, "planned_departure_date must be YYYY-MM-DD", http.StatusBadRequest)
+			return
+		}
 	}
 
 	result, err := db.Exec(
@@ -160,7 +172,7 @@ func deleteLane(w http.ResponseWriter, r *http.Request) {
 func scanLane(row rowScanner) (Lane, error) {
 	var lane Lane
 	var productID sql.NullInt64
-	var departure time.Time
+	var departure sql.NullTime
 	if err := row.Scan(&lane.ID, &lane.OwnerID, &productID, &departure); err != nil {
 		return Lane{}, err
 	}
@@ -168,7 +180,10 @@ func scanLane(row rowScanner) (Lane, error) {
 		id := int(productID.Int64)
 		lane.ProductID = &id
 	}
-	lane.PlannedDepartureDate = departure.Format(dateLayout)
+	if departure.Valid {
+		s := departure.Time.Format(dateLayout)
+		lane.PlannedDepartureDate = &s
+	}
 	return lane, nil
 }
 

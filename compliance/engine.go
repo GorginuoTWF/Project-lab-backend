@@ -3,7 +3,10 @@
 // values passed in — no queries happen in here.
 package compliance
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // Status is one cell's outcome for a (stop, required certification) pair.
 type Status string
@@ -40,25 +43,26 @@ type CertRecord struct {
 	VerifiedAt  *time.Time
 }
 
-// Stop is one lane_stops row. ExpectedArrival is nil when it hasn't been
-// recorded yet.
+// Stop is one lane_stops row.
 type Stop struct {
-	Sequence        int
-	CompanyID       int
-	ExpectedArrival *time.Time
+	Sequence  int
+	CompanyID int
 }
 
-// Leg is one lane_legs row — the transport connecting stop N and stop N+1.
-// CarrierCompanyID is nil when no carrier has been assigned to this leg
-// (the carrier is itself a companies row, same catalog stops use).
-// ExpectedArrival is the arrival time at the destination-side stop (N+1) —
-// what leg-scoped certifications are assessed against, mirroring
-// Stop.ExpectedArrival's own semantics.
+// Leg is one lane_legs row — the transport connecting FromStopSequence and
+// ToStopSequence. CarrierCompanyID is nil when no carrier has been
+// assigned to this leg (the carrier is itself a companies row, same
+// catalog stops use). ExpectedDurationHours is nil when lead time hasn't
+// been entered for this leg — see computeStopETAs: a lane with a gap
+// anywhere in its leg durations cannot compute an ETA for that stop or any
+// stop after it, and must not silently treat the gap as zero hours.
 type Leg struct {
-	Sequence         int
-	CarrierCompanyID *int
-	TransportMode    string
-	ExpectedArrival  *time.Time
+	Sequence              int
+	FromStopSequence      int
+	ToStopSequence        int
+	CarrierCompanyID      *int
+	TransportMode         string
+	ExpectedDurationHours *float64
 }
 
 // RequirementScope controls whether a product_requirements row applies to
@@ -106,7 +110,16 @@ type CellAssessment struct {
 	ExpiresAt           *time.Time // nil unless a held record with an expiry was found
 	EvidenceSource      string
 	AssessedAgainst     time.Time // the date the expiry was compared to
-	Approximate         bool      // true when the stop had no expected_arrival and the lane's departure date was used instead
+	// Approximate is true exactly when this stop's ETA could not be
+	// computed (a lead time is missing on an earlier leg of the route) —
+	// AssessedAgainst is then just the assessment date itself, not a real
+	// comparison basis, and Status is forced to StatusUnknown regardless
+	// of what certificate records exist. False means the ETA was
+	// successfully computed from assessmentDate + cumulative leg
+	// durations (round 2 of the risk-explainability branch — there is no
+	// more "a real stored arrival date was used" case, every date is now
+	// computed).
+	Approximate bool
 }
 
 // LegCellAssessment mirrors CellAssessment for a (leg, required
@@ -123,7 +136,7 @@ type LegCellAssessment struct {
 	ExpiresAt           *time.Time
 	EvidenceSource      string
 	AssessedAgainst     time.Time
-	Approximate         bool
+	Approximate         bool // see CellAssessment.Approximate's doc comment — same meaning, this leg's destination-stop ETA
 }
 
 // Summary aggregates a lane's stop AND leg cells together — a leg cell
@@ -182,14 +195,21 @@ var severity = map[Status]int{
 // boundary: expires_at is the last valid day), so it falls into
 // expiring_soon rather than expired.
 //
-// assessedAgainst per stop is ExpectedArrival when present; otherwise it
-// falls back to plannedDeparture and the cell is marked Approximate.
+// assessmentDate is the moment the assessment itself is being run (server
+// time, never a user-typed date — round 2 of the risk-explainability
+// branch removed date-entry from the UI entirely). Each stop's own
+// assessedAgainst is assessmentDate plus the cumulative
+// Leg.ExpectedDurationHours of every leg between the lane's origin and
+// that stop — see computeStopETAs. A stop that can't get a computed ETA
+// (a leg somewhere before it has no duration set) has every cell forced to
+// StatusUnknown with Approximate=true, rather than silently comparing
+// against assessmentDate itself as if that were a real estimate.
 //
 // AssessLane itself only ever assesses stops — it is kept as a thin
 // legs=nil wrapper around AssessLaneWithLegs so every pre-existing
 // caller/test (none of which know about legs) keeps working unchanged.
-func AssessLane(stops []Stop, requirements []Requirement, records []CertRecord, plannedDeparture time.Time, expiringSoonWindow time.Duration) Assessment {
-	return AssessLaneWithLegs(stops, nil, requirements, records, plannedDeparture, expiringSoonWindow)
+func AssessLane(stops []Stop, requirements []Requirement, records []CertRecord, assessmentDate time.Time, expiringSoonWindow time.Duration) Assessment {
+	return AssessLaneWithLegs(stops, nil, requirements, records, assessmentDate, expiringSoonWindow)
 }
 
 // AssessLaneWithLegs is AssessLane extended to also assess the legs
@@ -199,8 +219,9 @@ func AssessLane(stops []Stop, requirements []Requirement, records []CertRecord, 
 // is unknown, not not_held" rule, same latestRecordByCompanyAndType
 // lookup (a carrier is a company like any other, so no separate index is
 // needed).
-func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, records []CertRecord, plannedDeparture time.Time, expiringSoonWindow time.Duration) Assessment {
+func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, records []CertRecord, assessmentDate time.Time, expiringSoonWindow time.Duration) Assessment {
 	latest := latestRecordByCompanyAndType(records)
+	stopETA := computeStopETAs(stops, legs, assessmentDate)
 
 	cells := make([]CellAssessment, 0, len(stops)*len(requirements))
 	legCells := make([]LegCellAssessment, 0, len(legs)*len(requirements))
@@ -222,18 +243,18 @@ func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, re
 	}
 
 	for _, stop := range stops {
-		assessAgainst := plannedDeparture
-		approximate := true
-		if stop.ExpectedArrival != nil {
-			assessAgainst = *stop.ExpectedArrival
-			approximate = false
-		}
+		eta, ok := stopETA[stop.Sequence]
 
 		for _, req := range requirements {
 			if !req.appliesToStops() {
 				continue
 			}
-			cell := assessCell(stop, req, latest, assessAgainst, approximate, expiringSoonWindow)
+			var cell CellAssessment
+			if ok {
+				cell = assessCell(stop, req, latest, eta, false, expiringSoonWindow)
+			} else {
+				cell = unresolvedETACell(stop, req, assessmentDate)
+			}
 			cells = append(cells, cell)
 			counts[cell.Status]++
 			seq := stop.Sequence
@@ -242,18 +263,18 @@ func AssessLaneWithLegs(stops []Stop, legs []Leg, requirements []Requirement, re
 	}
 
 	for _, leg := range legs {
-		assessAgainst := plannedDeparture
-		approximate := true
-		if leg.ExpectedArrival != nil {
-			assessAgainst = *leg.ExpectedArrival
-			approximate = false
-		}
+		eta, ok := stopETA[leg.ToStopSequence]
 
 		for _, req := range requirements {
 			if !req.appliesToLeg(leg) {
 				continue
 			}
-			cell := assessLegCell(leg, req, latest, assessAgainst, approximate, expiringSoonWindow)
+			var cell LegCellAssessment
+			if ok {
+				cell = assessLegCell(leg, req, latest, eta, false, expiringSoonWindow)
+			} else {
+				cell = unresolvedETALegCell(leg, req, assessmentDate)
+			}
 			legCells = append(legCells, cell)
 			counts[cell.Status]++
 			seq := leg.Sequence
@@ -308,6 +329,35 @@ func AssessRecordStatus(record CertRecord, assessAgainst time.Time, expiringSoon
 		return StatusExpiringSoon, "still valid on the assessed date but expires within the warning window afterward"
 	default:
 		return StatusValid, "covers the assessed date with a comfortable margin"
+	}
+}
+
+// unresolvedETACell builds the forced-unknown cell for a stop whose ETA
+// couldn't be computed — see computeStopETAs. Deliberately bypasses the
+// normal record lookup entirely: even if a certificate record exists,
+// there is no knowable arrival date to compare its expiry against, so
+// claiming any status other than unknown would be a guess.
+func unresolvedETACell(stop Stop, req Requirement, assessmentDate time.Time) CellAssessment {
+	return CellAssessment{
+		StopSequence:        stop.Sequence,
+		CompanyID:           stop.CompanyID,
+		CertificationTypeID: req.CertificationTypeID,
+		Status:              StatusUnknown,
+		Reason:              "cannot compute this stop's expected arrival — a lead time is missing on an earlier leg of the route",
+		AssessedAgainst:     assessmentDate,
+		Approximate:         true,
+	}
+}
+
+func unresolvedETALegCell(leg Leg, req Requirement, assessmentDate time.Time) LegCellAssessment {
+	return LegCellAssessment{
+		LegSequence:         leg.Sequence,
+		CarrierCompanyID:    leg.CarrierCompanyID,
+		CertificationTypeID: req.CertificationTypeID,
+		Status:              StatusUnknown,
+		Reason:              "cannot compute this leg's expected arrival — a lead time is missing on an earlier leg of the route",
+		AssessedAgainst:     assessmentDate,
+		Approximate:         true,
 	}
 }
 
@@ -395,4 +445,46 @@ func isMoreRecent(a, b CertRecord) bool {
 		return false
 	}
 	return a.RecordedAt.After(b.RecordedAt)
+}
+
+// computeStopETAs walks the lane's stops in Sequence order, accumulating
+// each leg's ExpectedDurationHours to compute an expected arrival time per
+// stop. The first (lowest-sequence) stop's ETA is assessmentDate itself —
+// the lane's origin, reached at the moment of assessment. A stop is
+// present in the returned map (value = its computed ETA) only when every
+// leg between the origin and that stop has a duration set; a missing
+// duration anywhere along the path makes that stop's ETA — and every
+// later stop's — unresolvable, which is why a gap doesn't just affect one
+// stop but propagates forward exactly the way a real missing lead time
+// would (Блок 1 point 3: "don't substitute an average, don't count it as
+// zero").
+//
+// Legs are matched to stops by ToStopSequence (round-2 schema: every leg
+// already carries FromStopSequence/ToStopSequence — see lane_legs.go) —
+// not by array position, so an out-of-order or sparse legs slice is
+// handled the same as a well-formed one.
+func computeStopETAs(stops []Stop, legs []Leg, assessmentDate time.Time) map[int]time.Time {
+	sorted := make([]Stop, len(stops))
+	copy(sorted, stops)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Sequence < sorted[j].Sequence })
+
+	legByDestination := make(map[int]Leg, len(legs))
+	for _, leg := range legs {
+		legByDestination[leg.ToStopSequence] = leg
+	}
+
+	eta := make(map[int]time.Time, len(stops))
+	for i, stop := range sorted {
+		if i == 0 {
+			eta[stop.Sequence] = assessmentDate
+			continue
+		}
+		leg, hasLeg := legByDestination[stop.Sequence]
+		fromETA, fromResolved := eta[leg.FromStopSequence]
+		if !hasLeg || leg.ExpectedDurationHours == nil || !fromResolved {
+			continue // leave this stop (and transitively, anything after it) out of the map entirely
+		}
+		eta[stop.Sequence] = fromETA.Add(time.Duration(*leg.ExpectedDurationHours * float64(time.Hour)))
+	}
+	return eta
 }

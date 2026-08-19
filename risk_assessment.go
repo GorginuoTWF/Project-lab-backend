@@ -57,14 +57,16 @@ type riskAssessmentCell struct {
 // transport mode) and still needs to be shown between its two stops with
 // its carrier and transport mode (Stage 6 of CARRIER_COMPLIANCE_PROMPT.md).
 type riskAssessmentLeg struct {
-	Sequence              int     `json:"sequence"`
-	FromStopSequence      int     `json:"from_stop_sequence"`
-	ToStopSequence        int     `json:"to_stop_sequence"`
-	CarrierCompanyID      *int    `json:"carrier_company_id"`
-	CarrierCompanyName    *string `json:"carrier_company_name"`
-	TransportMode         string  `json:"transport_mode"`
-	ExpectedDurationHours float64 `json:"expected_duration_hours"`
-	ExpectedArrival       *string `json:"expected_arrival"`
+	Sequence           int     `json:"sequence"`
+	FromStopSequence   int     `json:"from_stop_sequence"`
+	ToStopSequence     int     `json:"to_stop_sequence"`
+	CarrierCompanyID   *int    `json:"carrier_company_id"`
+	CarrierCompanyName *string `json:"carrier_company_name"`
+	TransportMode      string  `json:"transport_mode"`
+	// ExpectedDurationHours is nil when lead time hasn't been entered for
+	// this leg (Блок 1, round 2: nullable, distinguishable from an
+	// explicit 0 — see migrations/0023_nullable_dates_and_duration.sql).
+	ExpectedDurationHours *float64 `json:"expected_duration_hours"`
 }
 
 // riskAssessmentLegCell mirrors riskAssessmentCell for a (leg x
@@ -216,12 +218,15 @@ func computeLaneRiskAssessment(laneID, userID, windowDays int) (riskAssessmentRe
 		return riskAssessmentResponse{}, fmt.Errorf("load records: %w", err)
 	}
 
-	departure, err := time.Parse(dateLayout, lane.PlannedDepartureDate)
-	if err != nil {
-		return riskAssessmentResponse{}, fmt.Errorf("parse departure: %w", err)
-	}
+	// Blok 1 (round 2): the assessment anchor is always the moment this
+	// evaluation is actually running — never a user-typed departure date
+	// (the UI no longer collects one; lanes.planned_departure_date is kept
+	// nullable and unread here on purpose, see migrations/
+	// 0023_nullable_dates_and_duration.sql). Each stop's own ETA is then
+	// computed inside the engine from cumulative leg durations.
+	assessmentDate := time.Now()
 
-	result := compliance.AssessLaneWithLegs(stops, legs, requirements, records, departure, time.Duration(windowDays)*24*time.Hour)
+	result := compliance.AssessLaneWithLegs(stops, legs, requirements, records, assessmentDate, time.Duration(windowDays)*24*time.Hour)
 
 	cells := make([]riskAssessmentCell, 0, len(result.Cells))
 	for _, c := range result.Cells {
@@ -348,9 +353,13 @@ func loadLaneForAssessment(laneID, userID int) (Lane, error) {
 	return scanLane(row)
 }
 
+// loadLaneStopsForAssessment no longer selects expected_arrival — the
+// engine computes each stop's ETA itself from cumulative leg durations
+// (Блок 1, round 2). The column stays in the schema (nullable, unused by
+// this path) rather than being dropped.
 func loadLaneStopsForAssessment(laneID int) ([]compliance.Stop, map[int]string, error) {
 	rows, err := db.Query(`
-		SELECT ls.sequence, ls.company_id, ls.expected_arrival, c.name
+		SELECT ls.sequence, ls.company_id, c.name
 		FROM lane_stops ls
 		JOIN companies c ON c.id = ls.company_id
 		WHERE ls.lane_id=$1
@@ -364,17 +373,11 @@ func loadLaneStopsForAssessment(laneID int) ([]compliance.Stop, map[int]string, 
 	names := map[int]string{}
 	for rows.Next() {
 		var sequence, companyID int
-		var expectedArrival sql.NullTime
 		var name string
-		if err := rows.Scan(&sequence, &companyID, &expectedArrival, &name); err != nil {
+		if err := rows.Scan(&sequence, &companyID, &name); err != nil {
 			return nil, nil, err
 		}
-		stop := compliance.Stop{Sequence: sequence, CompanyID: companyID}
-		if expectedArrival.Valid {
-			t := expectedArrival.Time
-			stop.ExpectedArrival = &t
-		}
-		stops = append(stops, stop)
+		stops = append(stops, compliance.Stop{Sequence: sequence, CompanyID: companyID})
 		names[companyID] = name
 	}
 	return stops, names, rows.Err()
@@ -389,7 +392,7 @@ func loadLaneStopsForAssessment(laneID int) ([]compliance.Stop, map[int]string, 
 func loadLaneLegsForAssessment(laneID int) ([]compliance.Leg, []riskAssessmentLeg, error) {
 	rows, err := db.Query(`
 		SELECT ll.sequence, ll.from_stop_sequence, ll.to_stop_sequence, ll.carrier_company_id,
-		       ll.transport_mode, ll.expected_duration_hours, ll.expected_arrival, c.name
+		       ll.transport_mode, ll.expected_duration_hours, c.name
 		FROM lane_legs ll
 		LEFT JOIN companies c ON c.id = ll.carrier_company_id
 		WHERE ll.lane_id=$1
@@ -405,17 +408,23 @@ func loadLaneLegsForAssessment(laneID int) ([]compliance.Leg, []riskAssessmentLe
 		var sequence, fromSeq, toSeq int
 		var carrierCompanyID sql.NullInt64
 		var transportMode string
-		var durationHours float64
-		var expectedArrival sql.NullTime
+		var durationHours sql.NullFloat64
 		var carrierName sql.NullString
-		if err := rows.Scan(&sequence, &fromSeq, &toSeq, &carrierCompanyID, &transportMode, &durationHours, &expectedArrival, &carrierName); err != nil {
+		if err := rows.Scan(&sequence, &fromSeq, &toSeq, &carrierCompanyID, &transportMode, &durationHours, &carrierName); err != nil {
 			return nil, nil, err
 		}
 
-		leg := compliance.Leg{Sequence: sequence, TransportMode: transportMode}
+		leg := compliance.Leg{
+			Sequence: sequence, FromStopSequence: fromSeq, ToStopSequence: toSeq,
+			TransportMode: transportMode,
+		}
 		row := riskAssessmentLeg{
 			Sequence: sequence, FromStopSequence: fromSeq, ToStopSequence: toSeq,
-			TransportMode: transportMode, ExpectedDurationHours: durationHours,
+			TransportMode: transportMode,
+		}
+		if durationHours.Valid {
+			leg.ExpectedDurationHours = &durationHours.Float64
+			row.ExpectedDurationHours = &durationHours.Float64
 		}
 		if carrierCompanyID.Valid {
 			id := int(carrierCompanyID.Int64)
@@ -424,12 +433,6 @@ func loadLaneLegsForAssessment(laneID int) ([]compliance.Leg, []riskAssessmentLe
 		}
 		if carrierName.Valid {
 			row.CarrierCompanyName = &carrierName.String
-		}
-		if expectedArrival.Valid {
-			t := expectedArrival.Time
-			leg.ExpectedArrival = &t
-			s := t.Format(dateLayout)
-			row.ExpectedArrival = &s
 		}
 
 		legs = append(legs, leg)

@@ -13,16 +13,22 @@ import (
 // and ToStopSequence (see migrations/0014_lane_legs.sql for why sequences,
 // not lane_stops.id). CarrierCompanyID is nil when no carrier has been
 // assigned yet; the compliance engine treats that as unknown, not an error.
+// ExpectedDurationHours is nullable (Блок 1, round 2 — see migrations/
+// 0023_nullable_dates_and_duration.sql): "not set" must be distinguishable
+// from an explicit 0 hours, which a NOT NULL DEFAULT 0 column could never
+// represent. ExpectedArrival stays for backward compatibility but is no
+// longer read by the compliance-assessment path (risk_assessment.go) —
+// see that file's loadLaneLegsForAssessment.
 type LaneLeg struct {
-	ID                    int     `json:"id"`
-	LaneID                int     `json:"lane_id"`
-	Sequence              int     `json:"sequence"`
-	FromStopSequence      int     `json:"from_stop_sequence"`
-	ToStopSequence        int     `json:"to_stop_sequence"`
-	CarrierCompanyID      *int    `json:"carrier_company_id"`
-	TransportMode         string  `json:"transport_mode"`
-	ExpectedDurationHours float64 `json:"expected_duration_hours"`
-	ExpectedArrival       *string `json:"expected_arrival"`
+	ID                    int      `json:"id"`
+	LaneID                int      `json:"lane_id"`
+	Sequence              int      `json:"sequence"`
+	FromStopSequence      int      `json:"from_stop_sequence"`
+	ToStopSequence        int      `json:"to_stop_sequence"`
+	CarrierCompanyID      *int     `json:"carrier_company_id"`
+	TransportMode         string   `json:"transport_mode"`
+	ExpectedDurationHours *float64 `json:"expected_duration_hours"`
+	ExpectedArrival       *string  `json:"expected_arrival"`
 }
 
 func listLaneLegs(w http.ResponseWriter, r *http.Request) {

@@ -79,6 +79,11 @@ CREATE TABLE lane_stops (
 );
 ```
 
+(`planned_departure_date` and `lane_legs.expected_duration_hours` were later changed to
+nullable by `migrations/0023_nullable_dates_and_duration.sql` — see "Assessed against a
+computed arrival estimate, not today" below. The columns above are shown as originally
+created for historical context.)
+
 `lanes.product_id` is not in the task's literal table description (which only lists
 "маршрут, владелец, планируемая дата отправления"). It was added because
 `GET /api/lanes/{id}/risk-assessment` cannot determine which certifications are required
@@ -109,9 +114,11 @@ is*, not by any single column. Three distinct states, three distinct database re
 ## The compliance engine (`compliance/engine.go`)
 
 A pure Go package — no database access, no HTTP. `AssessLane(stops, requirements, records,
-plannedDeparture, expiringSoonWindow)` takes plain data in and returns a full
-`(stop × requirement)` status matrix plus a summary. 11 table-driven tests in
-`compliance/engine_test.go` cover every required case; `go test ./compliance/...` — 11/11 pass.
+assessmentDate, expiringSoonWindow)` takes plain data in and returns a full
+`(stop × requirement)` status matrix plus a summary — see "Assessed against a computed
+arrival estimate, not today" below for what `assessmentDate` means and how each stop's own
+comparison date is derived from it. Table-driven tests in `compliance/engine_test.go` cover
+every required case; `go test ./compliance/...` passes.
 
 ### The five statuses
 
@@ -123,14 +130,58 @@ plannedDeparture, expiringSoonWindow)` takes plain data in and returns a full
 | `not_held` | A record exists with `status = 'not_held'` — confirmed absence. |
 | `unknown` | No record at all, a `held` record with no `expires_at`, **or** a `held` record that hasn't cleared the document+verification gate below. |
 
-### Assessed against the arrival date, not today
+### Assessed against a computed arrival estimate, not today (Блок 1, round 2)
 
-The engine always compares a certificate's `expires_at` to the *stop's* `expected_arrival`
-(falling back to the lane's `planned_departure_date`, with the cell marked `approximate:
-true`, if the stop has no arrival date recorded yet) — never to today's date. A product
-doesn't reach the third company today; a certificate that reads as fine right now can lapse
-long before the shipment actually arrives. This is why `expired` exists as a distinct,
-more severe outcome than "looks fine at a glance".
+Originally the engine compared a certificate's `expires_at` to a *stop's own*
+`expected_arrival` date — a value the UI collected via a date picker per stop, falling back
+to the lane's `planned_departure_date` when unset. Round 2 of the risk-explainability branch
+removed every date-input field from the UI entirely (no more `DEPARTURE DATE`, no more
+per-stop arrival dates) — dates are unreliable, easy-to-forget manual input for something
+the app can compute itself from data it already collects.
+
+**The new model.** `AssessLaneWithLegs(stops, legs, requirements, records, assessmentDate,
+expiringSoonWindow)` — the `plannedDeparture` parameter is now literally called
+`assessmentDate`: the moment the assessment itself is being run (`time.Now()` at the call
+site, `risk_assessment.go`'s `computeLaneRiskAssessment` — never a value read from the
+database or sent by a client). Each stop's own `assessedAgainst` is then *computed*:
+
+```
+eta(origin stop)   = assessmentDate
+eta(stop N)        = eta(stop N-1) + lane_legs.expected_duration_hours (the leg arriving at stop N)
+```
+
+implemented in `compliance/engine.go`'s `computeStopETAs`, walking stops in `Sequence` order
+and accumulating each connecting leg's `ExpectedDurationHours`. `lane_legs.expected_duration_hours`
+already existed (`migrations/0014_lane_legs.sql`, entered per-leg in the lane builder as
+"lead time") — this reuses it rather than inventing a second duration concept.
+
+**Missing lead time is not silently zero.** `ExpectedDurationHours` is nullable
+(`migrations/0023_nullable_dates_and_duration.sql` dropped its old `NOT NULL DEFAULT 0`,
+which made "not entered" indistinguishable from "entered as zero hours"). If any leg between
+the lane's origin and a given stop has no duration set, that stop's ETA — and every later
+stop's, since the gap propagates forward — cannot be computed. Every cell for that stop is
+then forced to `unknown` with the reason "cannot compute this stop's expected arrival — a
+lead time is missing on an earlier leg of the route", `assessed_against` set to
+`assessmentDate` itself only as a display placeholder, and `approximate: true`. This is the
+same "don't substitute an average, don't count it as zero" rule the task's own Блок 1
+required.
+
+**`approximate`'s meaning changed.** It used to mean "this stop had no `expected_arrival` of
+its own, the lane's `planned_departure_date` was used instead". There is no more per-stop
+recorded arrival to fall back FROM, so that distinction no longer exists — every
+`assessed_against` is now a computed estimate. The field is repurposed (same JSON key,
+different trigger): `true` now means "this stop/leg's ETA could not be computed at all"
+(the case above); `false` means the cumulative-duration computation succeeded. See
+`compliance/engine.go`'s `CellAssessment.Approximate` doc comment for the authoritative
+definition.
+
+**`lanes.planned_departure_date` and `lane_stops`/`lane_legs.expected_arrival` are kept, not
+dropped** (nullable columns, per the task's own "don't drop date fields" rule) — the
+assessment path (`risk_assessment.go`) simply no longer reads them. A product doesn't reach
+the third company at the moment someone happens to click "Evaluate Compliance"; a certificate
+that reads as fine right now can lapse long before the shipment's computed arrival at a later
+stop. This is still why `expired` exists as a distinct, more severe outcome than "looks fine
+at a glance" — the reasoning is unchanged, only the source of the comparison date is.
 
 ### A resolved ambiguity, stated plainly
 
@@ -218,10 +269,10 @@ under it.
 
 `GET /api/lanes/{id}/risk-assessment` (optional `?window_days=N`, default 30) is the main
 endpoint. Its response includes, for every cell: `status`, `reason` (a human sentence, not
-just the status code), `expires_at`, `evidence_source`, `assessed_against` (the date actually
-used), and `approximate` (true when no `expected_arrival` was on file and the lane's
-departure date was used as a fallback) — so the caller never has to ask "where did this
-number come from" separately.
+just the status code), `expires_at`, `evidence_source`, `assessed_against` (the computed ETA
+actually used), and `approximate` (true when that stop/leg's ETA could not be computed at
+all — see "Assessed against a computed arrival estimate, not today" above) — so the caller
+never has to ask "where did this number come from" separately.
 
 ---
 
