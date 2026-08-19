@@ -470,11 +470,74 @@ and said no" — exactly the distinction the Stage 3 detail panel now states exp
   Task 4 section above for the fuller reasoning). A real deployment would need per-company
   or per-organization write scoping on top of this role tier before this could hold anything
   but demo data.
-- **No assessment history is retained.** `GET /api/lanes/{id}/risk-assessment` is computed
-  fresh on every call from the current state of `company_certifications` — there is no
-  snapshot of what a lane's compliance status *was* on a past date, no audit trail of when a
-  status changed, and no record of who viewed or acted on a given assessment. If a
-  certificate expires between two calls, the second call simply reports the new status with
-  no trace of the first. A real GDP compliance tool would need to retain assessment history
-  for exactly the same reason the checksum exists: to prove what was known and when, after
-  the fact.
+- ~~**No assessment history is retained.**~~ **Resolved** (Этап 2,
+  feature/ui-fixes-and-route-estimate follow-up; this bullet was left stale here after that
+  landed — caught during round 3's own "verify a hypothesis against the code before acting on
+  it" self-check, since round 3's own prompt was grounded in this exact stale claim).
+  `POST /api/lanes/{id}/assessments` freezes the live result of `computeLaneRiskAssessment`
+  into `lane_assessments` (`lane_assessments.go`) — company names, cert dates, and checksums
+  copied as VALUES into the row's JSONB `payload` at that moment, not just foreign keys, so a
+  later edit to `company_certifications` can never rewrite what an already-taken snapshot
+  says (`lane_assessments_test.go`'s `TestLaneAssessment_FrozenAfterUnderlyingDataChanges`
+  proves this directly). `GET /api/lanes/{id}/assessments` lists every snapshot for a lane;
+  `GET /api/assessments/{id}` returns one in full. Only ever inserted, never updated or
+  deleted — there is no route for either, which is itself the audit-trail guarantee (an
+  UPDATE/DELETE route existing at all would be the leak). See the frontend's
+  `docs/RISK_MODEL.md` (Project-lab-frontend) for the "Save snapshot" / history-panel UI this
+  powers.
+  - **What round 3 (Blok 2) actually adds on top of the above:** `rules_version` — the
+    snapshot didn't record which version of the scoring rules produced it, so two old
+    snapshots from before and after a rules change couldn't be told apart. `coverage` — the
+    fraction of cells that resolved to something other than `unknown`, stored alongside
+    `overall_status` (no numeric "score" is stored: that's a frontend-only `RiskVerdict`
+    concept — see below). `GET /api/assessments/{id}/diff?against={otherId}` — a real
+    stop+certification-type comparison between two snapshots, absent before.
+  - **Deliberately not added:** a numeric `score` column on `lane_assessments`, even though
+    round 3's own prompt names one. Nothing on the backend computes a 0-100 score for a lane —
+    that number only exists client-side (`risk-explanation.service.ts`'s `RiskVerdict.score`,
+    Project-lab-frontend), built from data (operational site-capability flags) this backend
+    has no access to in the first place. Storing a fabricated backend-side score to match the
+    prompt's literal column list would violate this round's own explicit "don't invent data"
+    rule more than omitting the column does.
+
+## Remediation — "what would unblock this" (Блок 1, round 3)
+
+Every `not_held`/`expired` cell in `GET/POST /api/lanes/{id}/risk-assessment` (and the
+`leg_cells` equivalent) now carries a `remediation` array (`remediation.go`,
+`findRemediationCandidates`): other companies in the **same city** as the blocked company that
+hold that exact certification type in a status the engine would call `valid` or
+`expiring_soon` right now — real, verifiable facts read from `company_certifications`, never
+guessed. Ranked valid-with-document first, expiring_soon last, per the task's own rule; a
+`not_held`/`expired`/unverified-claim candidate is never suggested as a fix.
+
+**Why `city` and `storage_type` on `companies` at all** (migration `0024`): neither existed
+before this round. `storage_type` moves the site-capability concept that
+`site-attributes.util.ts` (Project-lab-frontend) previously synthesized from a hash of a
+`LogisticsLocation` code into a real, queryable database column — the frontend's version was
+always documented there as "a demo-quality stand-in, never fetched from any real site record";
+this is that real record for the one side of the equation the backend can actually own (the
+company a stop is assigned to).
+
+**What `storage_type` is deliberately NOT used for:** filtering or ranking remediation
+candidates. Doing that would require a "required handling regime" for a lane/product, and no
+table anywhere in this schema records one (`product_requirements` links a product to
+certification *types* only — GDP, CEIV, etc. — never a temperature/handling regime). Matching
+candidates against the blocked company's own `storage_type` as a stand-in for "what's required"
+would conflate "what this company happens to have" with "what's actually needed" and risks
+rejecting a good candidate — or accepting a wrong one — based on an invented proxy.
+`storage_type` is still returned on every candidate as honest, real context for a human to
+weigh, just never as a hard filter. If a real "required handling regime" concept is ever added
+to `lanes`/`products`, this is the natural place to start actually filtering by it.
+
+**Recording the decision** (item 7): `POST /api/lanes/{id}/assessments` accepts an optional
+JSON body — an array of `{stop_sequence | leg_sequence, certification_type_id, decision:
+"accepted"|"rejected", chosen_company_id?}` — and freezes each one onto its matching cell's
+`remediation_decision` field before the snapshot is stored, so "was a hint offered, and what did
+the evaluator do with it" is itself part of the permanent record, not just the hint. An empty or
+missing body (every caller before this round, including the existing
+`TestLaneAssessment_FrozenAfterUnderlyingDataChanges`) behaves exactly as before.
+
+**Demo data**: migration `0025` seeds a real, live "blocked in Brussels, fixable in Brussels"
+scenario — `Brussels Bonded Storage Ltd` (not_held GDP) and `Brussels Cold Chain Partners`
+(valid GDP, real generated PDF via `tools/gencerts`) — so this isn't only provable in an
+isolated unit test.

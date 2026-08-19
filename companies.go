@@ -21,16 +21,33 @@ var companyRoles = map[string]bool{
 	"distributor":  true,
 }
 
+// storageTypes mirrors the CHECK constraint on companies.storage_type
+// (migration 0024) — validated here too so a bad value fails with a clear
+// 400 instead of a raw Postgres constraint-violation error.
+var storageTypes = map[string]bool{
+	"ambient":          true,
+	"bonded_warehouse": true,
+	"cold_chain_2_8":   true,
+	"frozen_minus_20":  true,
+}
+
+// City/StorageType are nullable (migration 0024, Blok 1 round 3) — most
+// existing companies were seeded before either existed, and a company with
+// neither set simply can't be found as a remediation candidate (see
+// remediation.go) or matched by city, which is a correct "we don't know",
+// not an error.
 type Company struct {
-	ID      int    `json:"id"`
-	Name    string `json:"name"`
-	Country string `json:"country"`
-	Role    string `json:"role"`
+	ID          int     `json:"id"`
+	Name        string  `json:"name"`
+	Country     string  `json:"country"`
+	City        *string `json:"city"`
+	Role        string  `json:"role"`
+	StorageType *string `json:"storage_type"`
 }
 
 func listCompanies(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	rows, err := db.Query("SELECT id, name, country, role FROM companies ORDER BY name")
+	rows, err := db.Query("SELECT id, name, country, city, role, storage_type FROM companies ORDER BY name")
 	if err != nil {
 		serverError(w, "listCompanies query", err)
 		return
@@ -40,7 +57,7 @@ func listCompanies(w http.ResponseWriter, r *http.Request) {
 	companies := []Company{}
 	for rows.Next() {
 		var c Company
-		if err := rows.Scan(&c.ID, &c.Name, &c.Country, &c.Role); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Country, &c.City, &c.Role, &c.StorageType); err != nil {
 			serverError(w, "listCompanies scan", err)
 			return
 		}
@@ -62,8 +79,8 @@ func createCompany(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := db.QueryRow(
-		"INSERT INTO companies(name, country, role) VALUES($1, $2, $3) RETURNING id",
-		c.Name, c.Country, c.Role,
+		"INSERT INTO companies(name, country, city, role, storage_type) VALUES($1, $2, $3, $4, $5) RETURNING id",
+		c.Name, c.Country, c.City, c.Role, c.StorageType,
 	).Scan(&c.ID)
 	if err != nil {
 		serverError(w, "createCompany insert", err)
@@ -82,8 +99,8 @@ func getCompany(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var c Company
-	err = db.QueryRow("SELECT id, name, country, role FROM companies WHERE id=$1", id).
-		Scan(&c.ID, &c.Name, &c.Country, &c.Role)
+	err = db.QueryRow("SELECT id, name, country, city, role, storage_type FROM companies WHERE id=$1", id).
+		Scan(&c.ID, &c.Name, &c.Country, &c.City, &c.Role, &c.StorageType)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			http.Error(w, "Company not found", http.StatusNotFound)
@@ -114,8 +131,8 @@ func updateCompany(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := db.Exec(
-		"UPDATE companies SET name=$1, country=$2, role=$3 WHERE id=$4",
-		c.Name, c.Country, c.Role, id,
+		"UPDATE companies SET name=$1, country=$2, city=$3, role=$4, storage_type=$5 WHERE id=$6",
+		c.Name, c.Country, c.City, c.Role, c.StorageType, id,
 	)
 	if err != nil {
 		serverError(w, "updateCompany exec", err)
@@ -157,6 +174,9 @@ func validateCompany(c Company) string {
 	}
 	if !companyRoles[c.Role] {
 		return "Company role must be one of manufacturer, warehouse, carrier, distributor"
+	}
+	if c.StorageType != nil && !storageTypes[*c.StorageType] {
+		return "Company storage_type must be one of ambient, bonded_warehouse, cold_chain_2_8, frozen_minus_20"
 	}
 	return ""
 }

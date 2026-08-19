@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -91,6 +92,23 @@ func createLaneAssessment(w http.ResponseWriter, r *http.Request) {
 		}
 		serverError(w, "createLaneAssessment compute", err)
 		return
+	}
+
+	// Blok 1 item 7: an optional body naming which remediation hints were
+	// accepted/rejected — no body (or an empty one) at all is the normal,
+	// backward-compatible case (existing callers, and the test this
+	// endpoint already had, send none). A body that doesn't parse as the
+	// expected shape is a real client error, not silently ignored.
+	if r.Body != nil {
+		var decisions []remediationDecisionInput
+		raw, readErr := io.ReadAll(r.Body)
+		if readErr == nil && len(raw) > 0 {
+			if err := json.Unmarshal(raw, &decisions); err != nil {
+				http.Error(w, "Invalid remediation decisions body", http.StatusBadRequest)
+				return
+			}
+			applyRemediationDecisions(&assessment, decisions)
+		}
 	}
 
 	payload, err := json.Marshal(assessment)

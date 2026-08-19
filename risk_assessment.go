@@ -49,6 +49,26 @@ type riskAssessmentCell struct {
 	// document+verification gate.
 	Verified   bool    `json:"verified"`
 	VerifiedAt *string `json:"verified_at"`
+
+	// Remediation (Blok 1, round 3): who else, in the same city, holds this
+	// exact certification type valid/expiring_soon right now — see
+	// remediation.go. Only ever populated for not_held/expired cells (a
+	// "why" without a "what now" is half the tool, per this round's own
+	// framing); nil (not an empty array) for every other status, so the
+	// frontend can tell "not applicable" apart from "searched, found none".
+	// omitempty deliberately NOT used here: Go's encoding/json can't tell a
+	// nil slice apart from an empty one under omitempty, which would
+	// collapse "not applicable to this status" (nil -> absent) and
+	// "searched this city, found nobody" (empty [] -> also absent under
+	// omitempty) into the same missing field — exactly the ambiguity item
+	// 4 says must stay visible. nil marshals to JSON null; an explicit
+	// []remediationCandidate{} marshals to [].
+	Remediation []remediationCandidate `json:"remediation"`
+	// RemediationDecision is only ever set by createLaneAssessment when the
+	// POST body names this exact cell (Blok 1 item 7) — nil on every live
+	// GET .../risk-assessment response, since that endpoint takes no body
+	// and is never the thing being decided about.
+	RemediationDecision *remediationDecisionRecord `json:"remediation_decision,omitempty"`
 }
 
 // riskAssessmentLeg is the wire shape for one lane_legs row on its own —
@@ -99,6 +119,22 @@ type riskAssessmentLegCell struct {
 	// document+verification gate.
 	Verified   bool    `json:"verified"`
 	VerifiedAt *string `json:"verified_at"`
+
+	// See riskAssessmentCell.Remediation's own doc comment — same rule,
+	// keyed on the leg's carrier company instead of a stop's company.
+	// omitempty deliberately NOT used here: Go's encoding/json can't tell a
+	// nil slice apart from an empty one under omitempty, which would
+	// collapse "not applicable to this status" (nil -> absent) and
+	// "searched this city, found nobody" (empty [] -> also absent under
+	// omitempty) into the same missing field — exactly the ambiguity item
+	// 4 says must stay visible. nil marshals to JSON null; an explicit
+	// []remediationCandidate{} marshals to [].
+	Remediation []remediationCandidate `json:"remediation"`
+	// RemediationDecision is only ever set by createLaneAssessment when the
+	// POST body names this exact cell (Blok 1 item 7) — nil on every live
+	// GET .../risk-assessment response, since that endpoint takes no body
+	// and is never the thing being decided about.
+	RemediationDecision *remediationDecisionRecord `json:"remediation_decision,omitempty"`
 }
 
 type riskAssessmentSummary struct {
@@ -270,6 +306,14 @@ func computeLaneRiskAssessment(laneID, userID, windowDays int) (riskAssessmentRe
 			cell.VerifiedAt = detail.VerifiedAt
 		}
 
+		if c.Status == compliance.StatusNotHeld || c.Status == compliance.StatusExpired {
+			remediation, err := findRemediationCandidates(db, c.CompanyID, c.CertificationTypeID, assessmentDate, time.Duration(windowDays)*24*time.Hour)
+			if err != nil {
+				return riskAssessmentResponse{}, fmt.Errorf("find remediation for stop %d cert %d: %w", c.StopSequence, c.CertificationTypeID, err)
+			}
+			cell.Remediation = remediation
+		}
+
 		cells = append(cells, cell)
 	}
 
@@ -317,6 +361,14 @@ func computeLaneRiskAssessment(laneID, userID, windowDays int) (riskAssessmentRe
 				cell.DocumentSizeBytes = detail.DocumentSizeBytes
 				cell.Verified = detail.Verified
 				cell.VerifiedAt = detail.VerifiedAt
+			}
+
+			if c.Status == compliance.StatusNotHeld || c.Status == compliance.StatusExpired {
+				remediation, err := findRemediationCandidates(db, *c.CarrierCompanyID, c.CertificationTypeID, assessmentDate, time.Duration(windowDays)*24*time.Hour)
+				if err != nil {
+					return riskAssessmentResponse{}, fmt.Errorf("find remediation for leg %d cert %d: %w", c.LegSequence, c.CertificationTypeID, err)
+				}
+				cell.Remediation = remediation
 			}
 		}
 
