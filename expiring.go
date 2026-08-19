@@ -30,6 +30,19 @@ type expiringCertification struct {
 	// touches, as a stop or a leg carrier — never another user's lanes,
 	// same ownership boundary the query itself is already scoped by.
 	AffectedLaneIDs []int `json:"affected_lane_ids"`
+	// Status (round 4, Блок 2): "expiring_soon" or "expired" — which array
+	// this entry is ALSO in, restated on the entry itself. Added so the
+	// merged certificate-directory page (compliance-report, round 4) can
+	// render one flat, filterable table with a status column instead of
+	// needing two arrays plus positional bucket knowledge to know which
+	// status a row has.
+	Status string `json:"status"`
+	// HasDocument (round 4, Блок 2): the certificate-directory page's
+	// "document presence" column. Computed from the same document_path
+	// this handler already selects for compliance.CertRecord.HasDocument —
+	// just exposed on the wire now instead of only feeding the internal
+	// assessment.
+	HasDocument bool `json:"has_document"`
 }
 
 // unknownOrNotHeldEntry (Blok 3 item 3): "a real gap, distinct from
@@ -150,6 +163,8 @@ func getExpiringCertifications(w http.ResponseWriter, r *http.Request) {
 			ReferenceNumber:     referenceNumber,
 			Reason:              reason,
 			AffectedLaneIDs:     affectedLaneIDs,
+			Status:              string(recStatus),
+			HasDocument:         rec.HasDocument,
 		}
 		if recStatus == compliance.StatusExpiringSoon {
 			expiringSoon = append(expiringSoon, entry)

@@ -147,6 +147,33 @@ func TestGetExpiringCertifications_ExpiringSoon_HasAffectedLaneID(t *testing.T) 
 	}
 }
 
+// Round 4, Блок 2: Status/HasDocument were added to the wire shape so the
+// merged certificate-directory page can render a status column and a
+// document-presence column without needing two arrays plus positional
+// bucket knowledge.
+func TestGetExpiringCertifications_EntryCarriesStatusAndHasDocument(t *testing.T) {
+	f := newExpiringFixture(t)
+	f.heldValidWithDocument(time.Now().AddDate(0, 0, 10).Format("2006-01-02")) // within the 30-day window
+
+	resp := fetchExpiring(t, f.userID, 30)
+
+	found := false
+	for _, e := range resp.ExpiringSoon {
+		if e.CompanyID == f.companyID {
+			found = true
+			if e.Status != "expiring_soon" {
+				t.Errorf("Status = %q, want %q", e.Status, "expiring_soon")
+			}
+			if !e.HasDocument {
+				t.Errorf("HasDocument = false, want true (fixture attaches a document)")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("company not found in expiring_soon: %+v", resp.ExpiringSoon)
+	}
+}
+
 func TestGetExpiringCertifications_UnknownOrNotHeld_CapturesRealGap(t *testing.T) {
 	f := newExpiringFixture(t)
 	// No company_certifications row at all -> unknown, on this fixture's own lane.
