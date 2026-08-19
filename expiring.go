@@ -13,8 +13,9 @@ import (
 const defaultExpiringDays = 30
 
 // expiringCertification is one held-and-verified certification, currently
-// valid, that will lapse within the requested window — the wire shape for
-// GET /api/expiring.
+// valid, that will lapse within the requested window (or has already
+// lapsed — see expiringResponse.Expired) — the wire shape for
+// GET /api/expiring's expiring_soon/expired arrays.
 type expiringCertification struct {
 	CompanyID           int    `json:"company_id"`
 	CompanyName         string `json:"company_name"`
@@ -25,17 +26,43 @@ type expiringCertification struct {
 	ExpiresAt           string `json:"expires_at"`
 	ReferenceNumber     string `json:"reference_number"`
 	Reason              string `json:"reason"`
+	// AffectedLaneIDs (Blok 3 item 2): the caller's OWN lanes this company
+	// touches, as a stop or a leg carrier — never another user's lanes,
+	// same ownership boundary the query itself is already scoped by.
+	AffectedLaneIDs []int `json:"affected_lane_ids"`
 }
 
-// getExpiringCertifications answers "what's expiring across MY lanes in
-// the next N days" (Этап 4) — scoped to companies actually touched by the
-// caller's own lanes (as a stop or a leg's carrier), the same ownership
-// boundary every other lane-derived resource in this app uses. Reuses
-// compliance.AssessRecordStatus — the exact same held/document/
-// verification/expiry rules GET .../risk-assessment applies against a
-// stop's arrival date — just assessed against today instead, so "expiring
-// soon" means the same thing in both places rather than being a second,
-// separately-invented definition.
+// unknownOrNotHeldEntry (Blok 3 item 3): "a real gap, distinct from
+// 'expiring'" — a required certification this company either has no
+// record of at all, or has explicitly confirmed it does NOT hold, on one
+// of the caller's own lanes right now. Reuses computeLaneRiskAssessment
+// (the exact same function GET .../risk-assessment calls) rather than
+// re-deriving requirement matching a second time.
+type unknownOrNotHeldEntry struct {
+	LaneID            int    `json:"lane_id"`
+	StopSequence      *int   `json:"stop_sequence"`
+	LegSequence       *int   `json:"leg_sequence"`
+	CompanyName       string `json:"company_name"`
+	CertificationCode string `json:"certification_code"`
+	Status            string `json:"status"` // "unknown" | "not_held"
+	Reason            string `json:"reason"`
+}
+
+type expiringResponse struct {
+	ExpiringSoon     []expiringCertification `json:"expiring_soon"`
+	Expired          []expiringCertification `json:"expired"`
+	UnknownOrNotHeld []unknownOrNotHeldEntry `json:"unknown_or_not_held"`
+}
+
+// getExpiringCertifications answers "what's expiring (or already expired),
+// and what's simply unknown/not-held, across MY lanes in the next N days"
+// (Этап 4, extended Блок 1 round 3) — scoped to companies actually touched
+// by the caller's own lanes, the same ownership boundary every other
+// lane-derived resource in this app uses. Reuses
+// compliance.AssessRecordStatus / computeLaneRiskAssessment — the exact
+// same rules GET .../risk-assessment applies — just assessed against today
+// instead of an arrival date, so "expiring soon"/"expired" mean the same
+// thing in both places rather than being separately invented.
 func getExpiringCertifications(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	userID, _ := r.Context().Value(userIDContextKey).(int)
@@ -73,7 +100,8 @@ func getExpiringCertifications(w http.ResponseWriter, r *http.Request) {
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	window := time.Duration(days) * 24 * time.Hour
 
-	results := []expiringCertification{}
+	expiringSoon := []expiringCertification{}
+	expired := []expiringCertification{}
 	for rows.Next() {
 		var rec compliance.CertRecord
 		var companyName, certCode, certName, issuingBody, status, referenceNumber string
@@ -98,7 +126,7 @@ func getExpiringCertifications(w http.ResponseWriter, r *http.Request) {
 		}
 
 		recStatus, reason := compliance.AssessRecordStatus(rec, today, window)
-		if recStatus != compliance.StatusExpiringSoon {
+		if recStatus != compliance.StatusExpiringSoon && recStatus != compliance.StatusExpired {
 			continue
 		}
 
@@ -106,7 +134,12 @@ func getExpiringCertifications(w http.ResponseWriter, r *http.Request) {
 		if rec.ExpiresAt != nil {
 			expiresAtStr = rec.ExpiresAt.Format(dateLayout)
 		}
-		results = append(results, expiringCertification{
+		affectedLaneIDs, err := ownedLaneIDsTouchingCompany(rec.CompanyID, userID)
+		if err != nil {
+			serverError(w, "getExpiringCertifications affected lanes", err)
+			return
+		}
+		entry := expiringCertification{
 			CompanyID:           rec.CompanyID,
 			CompanyName:         companyName,
 			CertificationTypeID: rec.CertificationTypeID,
@@ -116,7 +149,120 @@ func getExpiringCertifications(w http.ResponseWriter, r *http.Request) {
 			ExpiresAt:           expiresAtStr,
 			ReferenceNumber:     referenceNumber,
 			Reason:              reason,
-		})
+			AffectedLaneIDs:     affectedLaneIDs,
+		}
+		if recStatus == compliance.StatusExpiringSoon {
+			expiringSoon = append(expiringSoon, entry)
+		} else {
+			expired = append(expired, entry)
+		}
 	}
-	json.NewEncoder(w).Encode(results)
+	if err := rows.Err(); err != nil {
+		serverError(w, "getExpiringCertifications rows", err)
+		return
+	}
+
+	unknownOrNotHeld, err := unknownOrNotHeldAcrossOwnedLanes(userID, days)
+	if err != nil {
+		serverError(w, "getExpiringCertifications unknown/not_held", err)
+		return
+	}
+
+	json.NewEncoder(w).Encode(expiringResponse{
+		ExpiringSoon:     expiringSoon,
+		Expired:          expired,
+		UnknownOrNotHeld: unknownOrNotHeld,
+	})
+}
+
+// ownedLaneIDsTouchingCompany returns every lane id (owned by userID) that
+// has companyID as a stop or as a leg's carrier — the "affected routes"
+// column (Blok 3 item 2).
+func ownedLaneIDsTouchingCompany(companyID, userID int) ([]int, error) {
+	rows, err := db.Query(`
+		SELECT DISTINCT lane_id FROM (
+			SELECT ls.lane_id FROM lane_stops ls
+			JOIN lanes l ON l.id = ls.lane_id
+			WHERE ls.company_id=$1 AND l.owner_id=$2
+			UNION
+			SELECT ll.lane_id FROM lane_legs ll
+			JOIN lanes l ON l.id = ll.lane_id
+			WHERE ll.carrier_company_id=$1 AND l.owner_id=$2
+		) affected
+		ORDER BY lane_id`,
+		companyID, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := []int{}
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// unknownOrNotHeldAcrossOwnedLanes evaluates every one of the caller's own
+// lanes that has a product picked, via the exact same
+// computeLaneRiskAssessment GET .../risk-assessment calls, and collects
+// every cell/leg cell whose CURRENT status is unknown or not_held — real
+// facts computed by the one implementation of the compliance rules, not a
+// second one invented for this endpoint.
+func unknownOrNotHeldAcrossOwnedLanes(userID, windowDays int) ([]unknownOrNotHeldEntry, error) {
+	rows, err := db.Query("SELECT id FROM lanes WHERE owner_id=$1 AND product_id IS NOT NULL", userID)
+	if err != nil {
+		return nil, err
+	}
+	var laneIDs []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		laneIDs = append(laneIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	entries := []unknownOrNotHeldEntry{}
+	for _, laneID := range laneIDs {
+		assessment, err := computeLaneRiskAssessment(laneID, userID, windowDays)
+		if err != nil {
+			continue // a lane that fails to assess (e.g. concurrently deleted) is skipped, not a hard error for the whole portfolio view
+		}
+		for _, c := range assessment.Cells {
+			if c.Status != "unknown" && c.Status != "not_held" {
+				continue
+			}
+			seq := c.StopSequence
+			entries = append(entries, unknownOrNotHeldEntry{
+				LaneID: laneID, StopSequence: &seq, CompanyName: c.CompanyName,
+				CertificationCode: c.CertificationCode, Status: c.Status, Reason: c.Reason,
+			})
+		}
+		for _, c := range assessment.LegCells {
+			if c.Status != "unknown" && c.Status != "not_held" {
+				continue
+			}
+			seq := c.LegSequence
+			carrierName := "no carrier assigned"
+			if c.CarrierCompanyName != nil {
+				carrierName = *c.CarrierCompanyName
+			}
+			entries = append(entries, unknownOrNotHeldEntry{
+				LaneID: laneID, LegSequence: &seq, CompanyName: carrierName,
+				CertificationCode: c.CertificationCode, Status: c.Status, Reason: c.Reason,
+			})
+		}
+	}
+	return entries, nil
 }
