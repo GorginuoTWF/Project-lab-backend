@@ -30,3 +30,7 @@ Thumbs.db
 # certificates committed so the document-viewing feature has something to
 # show out of the box (see migrations/0012_seed_certification_documents.sql).
 /evidence-storage/
+
+# Per-machine "don't ask again" Claude Code approvals — .claude/settings.json
+# itself (the committed permission policy) stays tracked; see docs/DEV_SETUP.md.
+.claude/settings.local.json
