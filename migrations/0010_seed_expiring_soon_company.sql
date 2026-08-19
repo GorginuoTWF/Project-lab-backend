@@ -1,10 +1,16 @@
 -- Adds the fifth status the demo dataset was missing: a company whose
 -- certificate is still valid on the stop's arrival date, but lapses
--- within the warning window (7 days) after it -> expiring_soon. This is
--- the most debatable rule in the engine (see compliance/engine.go's doc
--- comment on the resolved expiring_soon/expired boundary ambiguity), so
--- it's worth being able to see it live in the demo data, not just in the
--- unit tests.
+-- within the warning window after it -> expiring_soon. The window was 7
+-- days when this comment was first written; the engine's real constant
+-- (defaultExpiringSoonWindowDays, risk_assessment.go) is 30 days as of the
+-- round 4 audit that corrected this comment -- check that constant, not
+-- this file, for the current value. This is the most debatable rule in the
+-- engine (see compliance/engine.go's doc comment on the resolved
+-- expiring_soon/expired boundary ambiguity), so it's worth being able to
+-- see it live in the demo data, not just in the unit tests. (The literal
+-- expires_at below is also superseded — see migrations/0027 for why a
+-- fixed calendar date here decays over real time, and where the live
+-- value actually comes from.)
 --
 -- Appends to the same lane 0009 created (owned by the demo user, for the
 -- same product) as stop 5, rather than creating a whole new lane, so the

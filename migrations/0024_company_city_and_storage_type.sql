@@ -11,9 +11,13 @@
 -- backend a "required handling regime" concept for a lane/product — no such
 -- concept exists anywhere in this schema, and inventing one now would be
 -- exactly the kind of fabricated data this round's own rules forbid.
--- Remediation (remediation.go) therefore matches a REAL LIKE-FOR-LIKE
--- capability: an alternative company whose storage_type covers the blocked
--- company's OWN storage_type, not an externally-specified requirement.
+-- Remediation (remediation.go) matches candidates by city and certification
+-- status only — storage_type is returned as informational context, never
+-- filtered or ranked on (an earlier draft of this migration's own comment
+-- said otherwise; corrected during the round 4 audit to match what
+-- actually shipped — see remediation.go's own doc comment and
+-- docs/COMPLIANCE_RISK.md's "What storage_type is deliberately NOT used
+-- for" section for the reasoning).
 --
 -- city is new too — "candidates in the same city" has no meaning without
 -- it, and companies never had a location finer than country.

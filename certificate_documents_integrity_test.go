@@ -41,7 +41,7 @@ func TestCheckCertificationDocumentIntegrity(t *testing.T) {
 
 	var userID, companyID, certTypeID int
 	if err := conn.QueryRow(
-		"INSERT INTO users (name, email, password) VALUES ('Integrity Test User', 'integrity-test-"+time.Now().Format("20060102150405.000000000")+"@example.com', 'x') RETURNING id",
+		"INSERT INTO users (name, email, password) VALUES ('Integrity Test User', 'integrity-test-" + time.Now().Format("20060102150405.000000000") + "@example.com', 'x') RETURNING id",
 	).Scan(&userID); err != nil {
 		t.Fatalf("fixture: insert user: %v", err)
 	}

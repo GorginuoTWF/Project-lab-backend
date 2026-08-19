@@ -268,11 +268,16 @@ operations additionally confirm the parent lane is owned before touching anythin
 under it.
 
 `GET /api/lanes/{id}/risk-assessment` (optional `?window_days=N`, default 30) is the main
-endpoint. Its response includes, for every cell: `status`, `reason` (a human sentence, not
-just the status code), `expires_at`, `evidence_source`, `assessed_against` (the computed ETA
-actually used), and `approximate` (true when that stop/leg's ETA could not be computed at
-all — see "Assessed against a computed arrival estimate, not today" above) — so the caller
-never has to ask "where did this number come from" separately.
+endpoint. Its response always includes, for every cell, at least: `status`, `reason` (a human
+sentence, not just the status code), `expires_at`, `evidence_source`, `assessed_against` (the
+computed ETA actually used), and `approximate` (true when that stop/leg's ETA could not be
+computed at all — see "Assessed against a computed arrival estimate, not today" above) — so
+the caller never has to ask "where did this number come from" separately. The full field list
+has grown since this paragraph was first written (document metadata, verification state,
+`remediation`, `remediation_decision`) — `riskAssessmentCell`/`riskAssessmentLegCell` in
+`risk_assessment.go` are the source of truth for the exact current shape, not this paragraph.
+`POST /api/lanes/{id}/assessments` (not this same GET path — see "Assessment history" below)
+computes the identical thing and additionally freezes it into `lane_assessments`.
 
 ---
 
@@ -290,9 +295,21 @@ One lane, five stops, one status each — login `compliance-demo@example.com` /
 5. **Epsilon Cross-Dock Hub** (warehouse) — holds GDP, valid *on* arrival but lapses within
    the warning window shortly after → `expiring_soon`
 
-Verified end to end against the real Postgres instance after applying the migration: logging
-in as the demo user and calling `GET /api/lanes/{id}/risk-assessment` returns exactly this
-sequence of statuses, with `worst_stop_sequence` correctly pointing at stop 2 (Beta, `expired`).
+This was true, and directly verified, at the moment the seed migrations were written — but
+**it was not guaranteed to stay true**, because the assessment anchor is `time.Now()` (see
+above): as real calendar time passed, each stop's computed ETA moved forward against the SAME
+fixed cert expiry dates originally written into migrations 0009/0010. Round 4's audit confirmed
+this had already broken the demo (Beta's `expired`, originally computed against a fixed
+2026-09-10 arrival, had drifted to `expiring_soon`, which also moved `worst_stop_sequence` off
+of stop 2) and fixed it: `migrations/0027_relativize_demo_dates.sql` re-anchors every demo
+cert's `issued_at`/`expires_at` to `now()` at the moment that migration runs, using offsets
+calibrated against each stop's fixed ETA-from-origin (see that file's own comment for the exact
+per-company reasoning). `valid`/`expired`/`unknown`/`not_held` are now stable indefinitely (an
+improvement over the original design, not just a reset); `expiring_soon` is inherently a
+transient window and will itself decay to `expired` roughly 30 days after migration 0027 was
+applied — a real, correctly-computed outcome, not a bug, and not stabilizable without a
+scheduled reseed job (new functionality, out of scope this round). See `docs/PROJECT_AUDIT.md`
+for the full writeup.
 
 ---
 
