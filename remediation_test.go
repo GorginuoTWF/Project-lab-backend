@@ -336,3 +336,59 @@ func TestLaneAssessment_RemediationDecision_PersistsInSnapshot(t *testing.T) {
 		t.Errorf("re-fetched snapshot payload does not contain the recorded rejected decision: %s", getRec.Body.String())
 	}
 }
+
+// Regression: the frontend's existing createLaneAssessment call (predating
+// this feature) always POSTs "{}" as a generic empty body, never a bare
+// empty body — caught live against the running dev server, where an
+// initial version of the body-parsing change 400'd on exactly this input.
+func TestLaneAssessment_EmptyObjectBody_TreatedAsNoDecisions(t *testing.T) {
+	conn := testDB(t)
+	t.Cleanup(func() { conn.Close() })
+	db = conn
+
+	var userID, companyID, certTypeID, productID, laneID int
+	mustScanID := func(query string, args ...any) int {
+		t.Helper()
+		var id int
+		if err := conn.QueryRow(query, args...).Scan(&id); err != nil {
+			t.Fatalf("fixture setup failed (%q): %v", query, err)
+		}
+		return id
+	}
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := conn.Exec(query, args...); err != nil {
+			t.Fatalf("fixture setup failed (%q): %v", query, err)
+		}
+	}
+
+	userID = mustScanID(
+		"INSERT INTO users (name, email, password) VALUES ($1, $2, 'x') RETURNING id",
+		"empty-body-test", "empty-body-test-"+time.Now().Format("20060102150405.000000000")+"@example.com",
+	)
+	companyID = mustScanID("INSERT INTO companies (name, country, role) VALUES ($1, 'XX', 'manufacturer') RETURNING id", "Empty Body Test Co")
+	certTypeID = mustScanID("INSERT INTO certification_types (code, name, issuing_body) VALUES ($1, 'Empty Body Test Cert', 'Test Body') RETURNING id", "EMPTYBODY")
+	productID = mustScanID("INSERT INTO products (name) VALUES ($1) RETURNING id", "Empty Body Test Product")
+	mustExec("INSERT INTO product_requirements (product_id, certification_type_id, applies_to, transport_mode) VALUES ($1, $2, 'stop', '')", productID, certTypeID)
+	laneID = mustScanID("INSERT INTO lanes (owner_id, product_id, planned_departure_date) VALUES ($1, $2, '2027-01-01') RETURNING id", userID, productID)
+	mustExec("INSERT INTO lane_stops (lane_id, sequence, company_id, expected_arrival) VALUES ($1, 1, $2, '2027-01-05')", laneID, companyID)
+
+	t.Cleanup(func() {
+		conn.Exec("DELETE FROM lane_assessments WHERE lane_id=$1", laneID)
+		conn.Exec("DELETE FROM lane_stops WHERE lane_id=$1", laneID)
+		conn.Exec("DELETE FROM lanes WHERE id=$1", laneID)
+		conn.Exec("DELETE FROM product_requirements WHERE product_id=$1", productID)
+		conn.Exec("DELETE FROM products WHERE id=$1", productID)
+		conn.Exec("DELETE FROM certification_types WHERE id=$1", certTypeID)
+		conn.Exec("DELETE FROM companies WHERE id=$1", companyID)
+		conn.Exec("DELETE FROM users WHERE id=$1", userID)
+	})
+
+	ctx := context.WithValue(context.Background(), userIDContextKey, userID)
+	req := httptest.NewRequest(http.MethodPost, pathForLaneAssessments(laneID), strings.NewReader("{}")).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	createLaneAssessment(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("createLaneAssessment with {} body status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}

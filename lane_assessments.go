@@ -95,14 +95,18 @@ func createLaneAssessment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Blok 1 item 7: an optional body naming which remediation hints were
-	// accepted/rejected — no body (or an empty one) at all is the normal,
-	// backward-compatible case (existing callers, and the test this
-	// endpoint already had, send none). A body that doesn't parse as the
-	// expected shape is a real client error, not silently ignored.
+	// accepted/rejected. No body, an empty body, and "{}" are all the same
+	// "no decisions" case — the frontend's own createLaneAssessment call
+	// predates this feature and always sends "{}" as a generic empty POST
+	// body, so that has to keep meaning "nothing to record", not a parse
+	// error (caught live: an actual curl against the running dev server
+	// with body "{}" 400'd before this fix). A body that's neither empty/
+	// "{}" nor a valid decisions array is a real client error.
 	if r.Body != nil {
-		var decisions []remediationDecisionInput
 		raw, readErr := io.ReadAll(r.Body)
-		if readErr == nil && len(raw) > 0 {
+		trimmed := strings.TrimSpace(string(raw))
+		if readErr == nil && trimmed != "" && trimmed != "{}" {
+			var decisions []remediationDecisionInput
 			if err := json.Unmarshal(raw, &decisions); err != nil {
 				http.Error(w, "Invalid remediation decisions body", http.StatusBadRequest)
 				return
